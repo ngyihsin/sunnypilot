@@ -92,9 +92,19 @@ class TestTracker(OpenpilotTestCase):
     assert any(s.camera_ahead for _, s in drive(make(site(heading=40, freeway=1, exact=1)), 100))
 
   def test_city_street_below_freeway(self):
-    assert not any(s.camera_ahead for _, s in drive(make(site(limit=50)), 100))
-    assert any(s.camera_ahead for _, s in drive(make(site(limit=50)), 80))
-    assert any(s.camera_ahead for _, s in drive(make(site(limit=60, freeway=1)), 100))
+    # far over the limit: shown and announced once, but never told to slow down
+    for kph in (75, 105):
+      log = drive(make(site(limit=50)), kph)
+      assert count_alerts(log, CameraAlert.ahead) == 1
+      assert not any(s.overspeed or s.alert == CameraAlert.overspeed for _, s in log)
+    for log in (drive(make(site(limit=50)), 68), drive(make(site(limit=60, freeway=1)), 100)):
+      assert count_alerts(log, CameraAlert.overspeed) >= 1
+
+  def test_street_camera_found_on_the_ramp(self):
+    tracker = make(site(limit=50))
+    assert any(s.camera_ahead for _, s in drive(tracker, 65, start=-380., end=-250.))
+    log = drive(tracker, 105, start=-250., t0=10.)
+    assert log[0][1].camera_ahead and not any(s.overspeed or s.alert == CameraAlert.overspeed for _, s in log)
 
   def test_parallel_road(self):
     assert not any(s.camera_ahead for _, s in drive(make(site(east=120.)), 60))
@@ -105,6 +115,42 @@ class TestTracker(OpenpilotTestCase):
   def test_listed_twice(self):
     log = drive(make(site(), site(north=200.)), 60)
     assert count_alerts(log, CameraAlert.ahead) == 1
+
+  def test_listed_twice_with_different_limits(self):
+    for other in (0, 70):
+      log = drive(make(site(limit=50), site(north=-90., limit=other)), 62)
+      first = next(n for n, s in log if s.alert == CameraAlert.overspeed)
+      assert first < -180., (other, first)
+      assert count_alerts(log, CameraAlert.ahead) == 1
+      assert all(s.limit_kph == 50 for n, s in log if s.camera_ahead)
+
+  def test_round_the_block(self):
+    tracker = make(site())
+    assert count_alerts(drive(tracker, 50, end=-150.), CameraAlert.ahead) == 1
+    # turns off, and comes back to the same road after a minute
+    for k in range(300):
+      assert not tracker.update(50. + k * DT, LAT - 150. / METERS_PER_DEG, LON + 0.002, 90., 10.).camera_ahead
+    assert count_alerts(drive(tracker, 50, start=-280., t0=120.), CameraAlert.ahead) == 1
+
+  def test_curve_does_not_announce_again(self):
+    tracker = make(site())
+    drive(tracker, 50, end=-250.)
+    for k in range(25):
+      tracker.update(60. + k * DT, LAT - 250. / METERS_PER_DEG, LON, 80., 14.)
+    assert count_alerts(drive(tracker, 50, start=-250., t0=65.), CameraAlert.ahead) == 0
+
+  def test_u_turn(self):
+    tracker = make(site(heading=0), site(north=-60., heading=180))
+    assert count_alerts(drive(tracker, 50, end=150.), CameraAlert.ahead) == 1
+    assert count_alerts(drive(tracker, 50, start=150., end=-300., heading=180., t0=100.), CameraAlert.ahead) == 1
+
+  def test_average_speed_zone_may_continue(self):
+    log = drive(make(site(limit=60, avg_zone=1)), 70, end=4000.)
+    after = [(n, s) for n, s in log if n > 5.]
+    assert all(s.zone_may_continue == (n <= 3000.) for n, s in after if abs(n - 3000.) > 10.)
+    assert all(s.limit_kph == 60 and s.overspeed and s.alert == CameraAlert.none for n, s in after if n < 2990.)
+    assert not any(s.camera_ahead for _, s in after)
+    assert not any(s.zone_may_continue for _, s in drive(make(site(limit=60)), 70))
 
   def test_next_camera_is_announced(self):
     log = drive(make(site(north=-400.), site(north=200., limit=50)), 48)
@@ -147,9 +193,33 @@ class TestCamerad(OpenpilotTestCase):
     assert all(e.permanent for e in camera.events)  # also shown while not engaged
 
   def test_bad_gps(self):
-    for valid, kwargs in ((False, {}), (True, {"hasFix": False}), (True, {"horizontalAccuracy": 80.})):
+    for valid, kwargs in ((False, {}), (True, {"hasFix": False}), (True, {"horizontalAccuracy": 80.}),
+                          (True, {"horizontalAccuracy": 0., "fused": False})):
       msg = self.camerad().update(0., self.gps(**kwargs), valid)
       assert not msg.valid and not msg.speedCameraSP.cameraAhead and len(msg.speedCameraSP.events) == 0
+
+  def test_paused_without_position(self):
+    camerad = self.camerad()
+    assert not camerad.update(0., self.gps(), True).speedCameraSP.paused
+    assert not camerad.update(2., self.gps(), False).speedCameraSP.paused
+    assert camerad.update(4., self.gps(), False).speedCameraSP.paused
+    assert not camerad.update(5., self.gps(), True).speedCameraSP.paused
+
+  def test_never_covers_a_driving_alert(self):
+    from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
+    from openpilot.selfdrive.selfdrived.events import EVENTS
+    from openpilot.cereal import log
+    sm = {'speedCameraSP': self.camerad(limit=60).update(0., self.gps(), True).speedCameraSP}
+    steer = cast(Any, EVENTS[log.OnroadEvent.EventName.steerSaturated][ET.WARNING])
+    steer.alert_type = "steerSaturated/warning"
+    for name in (EventNameSP.speedCameraAhead, EventNameSP.speedCameraOverspeed):
+      am = AlertManager()
+      camera = cast(Any, EVENTS_SP[name][ET.PERMANENT])(None, None, sm, True, 0, None)
+      camera.alert_type = "camera"
+      am.add_many(0, [steer])
+      am.add_many(1, [steer, camera])  # the camera alert starts later
+      am.process_alerts(1, set())
+      assert am.current_alert.alert_text_1 == steer.alert_text_1
 
   def test_raw_heading_is_ignored_when_slow(self):
     camerad = self.camerad()
@@ -164,7 +234,7 @@ class TestCamerad(OpenpilotTestCase):
   def test_alert_text(self):
     sm = {'speedCameraSP': self.camerad(limit=60, avg_zone=1).update(0., self.gps(), True).speedCameraSP}
     alert = speed_camera_ahead_alert(None, None, cast(Any, sm), True, 0, None)
-    assert (alert.alert_text_1, alert.alert_text_2) == ("Average Speed Zone 60 km/h", "200 m ahead")
+    assert (alert.alert_text_1, alert.alert_text_2) == ("Average Speed Zone 60 km/h", "200 m ahead, may go on")
 
 
 class TestData(OpenpilotTestCase):
@@ -180,6 +250,17 @@ class TestData(OpenpilotTestCase):
     c = {"id": "a", "lat": 24., "lon": 121., "limit_kph": 50, "bearing_deg": 90., "type": 1, "source": "tw_npa", "freeway": False}
     rows = convert([c, c | {"id": "b", "source": "osm"}, c | {"id": "c", "bearing_deg": -1.}, c | {"id": "d", "lat": 0.}])
     assert [(r["id"], r["heading_deg"]) for r in rows] == [("a", 90), ("b", ""), ("c", "")]
+
+  def test_osm_duplicates(self):
+    c = {"lat": 24., "lon": 121., "limit_kph": 50, "bearing_deg": 90., "type": 1, "source": "tw_npa", "freeway": False}
+    osm = {"source": "osm", "bearing_deg": -1.}
+    def north(m):
+      return {"lat": 24. + m / METERS_PER_DEG}
+    rows = convert([c | {"id": "npa_a"},
+                    c | osm | north(200.) | {"id": "osm_same"}, c | osm | north(200.) | {"id": "osm_unknown", "limit_kph": 0},
+                    c | osm | north(80.) | {"id": "osm_old_limit", "limit_kph": 70},
+                    c | osm | north(200.) | {"id": "osm_other", "limit_kph": 70}, c | osm | north(400.) | {"id": "osm_far"}])
+    assert [r["id"] for r in rows] == ["npa_a", "osm_far", "osm_other"]
 
   def test_carriageway_heading(self):
     # a route that goes south overall, but due west at the camera. Traffic drives on the right, so southbound is the northern one here.

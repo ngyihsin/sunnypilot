@@ -528,4 +528,6 @@ struct SpeedCameraSP @0xa4f1eb3323f5f582 {
   averageSpeedZone @3 :Bool;
   overspeed @4 :Bool;
   events @5 :List(OnroadEventSP.Event);
+  zoneMayContinue @6 :Bool;  # passed the listed position of an average speed zone, speedLimit is still set
+  paused @7 :Bool;  # no usable position, cameras can't be found
 }

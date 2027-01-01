@@ -4,6 +4,8 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import time
+
 import raylib_nb as rl
 
 from openpilot.common.constants import CV
@@ -17,13 +19,15 @@ MARGIN_TOP = 14
 MARGIN_RIGHT = 54  # the confidence ball moves along the right edge
 LIMIT_FONT_SIZES = (40, 30)  # up to two digits, three digits
 DISTANCE_FONT_SIZE = 30
+PAUSED_FONT_SIZE = 24
+STARTUP_TIME = 15.0  # s, until the first position
 
 RED = rl.Color(235, 32, 32, 255)
 ORANGE = rl.Color(255, 149, 0, 255)
 
 
 class SpeedCameraIndicator:
-  """Limit sign with the distance to the speed camera ahead, at the top right."""
+  """Limit sign with the distance to the speed camera ahead, at the top right. Also says when cameras can't be found."""
 
   def __init__(self):
     self._font = gui_app.font(FontWeight.BOLD)
@@ -31,18 +35,26 @@ class SpeedCameraIndicator:
     self._limit_text = ""
     self._distance_text = ""
     self._overspeed = False
+    self._paused = False
 
   def update(self, can_draw: bool) -> None:
     sm = ui_state.sm
     camera = sm['speedCameraSP']
-    visible = ui_state.started and sm.alive['speedCameraSP'] and camera.cameraAhead
+    alive = sm.alive['speedCameraSP']
+    enabled = ui_state.started
+    paused = enabled and (camera.paused or not alive) and time.monotonic() - ui_state.started_time > STARTUP_TIME
+    visible = paused or (ui_state.started and alive and (camera.cameraAhead or camera.zoneMayContinue))
     self._alpha_filter.update(1.0 if visible and can_draw else 0.0)
     if not visible:
       return  # keep the last text while fading out
+    self._paused = paused
 
     conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     self._limit_text = str(round(camera.speedLimit * conversion)) if camera.speedLimit > 0 else "!"
-    self._distance_text = f"{round(camera.distance, -1):.0f} m" if ui_state.is_metric else f"{round(camera.distance * 3.28084, -2):.0f} ft"
+    if camera.zoneMayContinue:
+      self._distance_text = "zone?"
+    else:
+      self._distance_text = f"{round(camera.distance, -1):.0f} m" if ui_state.is_metric else f"{round(camera.distance * 3.28084, -2):.0f} ft"
     self._overspeed = camera.overspeed
 
   def _draw_centered(self, text: str, size: int, center: rl.Vector2, color: rl.Color) -> None:
@@ -52,6 +64,12 @@ class SpeedCameraIndicator:
   def render(self, rect: rl.Rectangle) -> None:
     alpha = self._alpha_filter.x
     if alpha < 1e-2:
+      return
+
+    if self._paused:
+      center_x = rect.x + rect.width - MARGIN_RIGHT - SIGN_RADIUS
+      for k, text in enumerate(("camera", "alerts", "paused")):
+        self._draw_centered(text, PAUSED_FONT_SIZE, rl.Vector2(center_x, rect.y + MARGIN_TOP + (k + 0.5) * PAUSED_FONT_SIZE), rl.fade(rl.WHITE, alpha * 0.7))
       return
 
     center = rl.Vector2(rect.x + rect.width - MARGIN_RIGHT - SIGN_RADIUS, rect.y + MARGIN_TOP + SIGN_RADIUS)

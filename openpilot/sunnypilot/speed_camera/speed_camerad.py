@@ -21,6 +21,7 @@ EventNameSP = custom.OnroadEventSP.EventName
 
 RATE = 5.  # Hz
 MAX_POSITION_ERROR = 50.0  # m
+PAUSED_DELAY = 3.0  # s
 
 ALERT_EVENTS = {
   CameraAlert.ahead: EventNameSP.speedCameraAhead,
@@ -33,10 +34,13 @@ class SpeedCamerad:
     self.tracker = SpeedCameraTracker(db if db is not None else CameraDatabase.load())
     self.events = EventsSP()
     self.heading: float | None = None
+    self.position_ok_t: float | None = None
 
   def update(self, t: float, gps, gps_valid: bool):
-    # qcom reports no horizontal accuracy, which reads as 0
-    position_ok = gps_valid and gps.hasFix and gps.horizontalAccuracy < MAX_POSITION_ERROR
+    # The raw qcom fix has no horizontal accuracy, which reads as 0. It can be hundreds of meters off.
+    position_ok = gps_valid and gps.hasFix and 0. < gps.horizontalAccuracy < MAX_POSITION_ERROR
+    if position_ok or self.position_ok_t is None:
+      self.position_ok_t = t
 
     # the raw fix has no usable heading when slow, the fused one does
     if position_ok and (gps.fused or gps.speed >= MIN_SPEED):
@@ -57,6 +61,8 @@ class SpeedCamerad:
     camera.speedLimit = state.limit_kph * CV.KPH_TO_MS
     camera.averageSpeedZone = state.avg_zone
     camera.overspeed = state.overspeed
+    camera.zoneMayContinue = state.zone_may_continue
+    camera.paused = t - self.position_ok_t > PAUSED_DELAY  # such as in a long tunnel
     camera.events = self.events.to_msg()
     return msg
 

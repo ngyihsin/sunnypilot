@@ -10,6 +10,7 @@
 Both were collected and cleaned up by [opview-osm](https://github.com/herizon1054/opview-osm). Because of the OpenStreetMap rows,
 the file as a whole is available under ODbL 1.0.
 
+- OpenStreetMap sites next to a police site are left out, as they are the same camera without its direction.
 - `limit_kph` is 0 when it is unknown.
 - `heading_deg` is the direction of travel that is enforced. It is empty for both directions, or when the source only names a place.
 - `heading_exact` is 1 when the heading was measured on the OpenStreetMap carriageway. Otherwise it is the nominal compass point.
