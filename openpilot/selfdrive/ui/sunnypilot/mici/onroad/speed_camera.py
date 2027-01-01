@@ -54,14 +54,16 @@ class SpeedCameraIndicator:
     conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     self._limit_text = str(round(camera.speedLimit * conversion)) if camera.speedLimit > 0 else "!"
     self._zone_text = ""
-    if in_zone:
-      self._distance_text = f"avg {round(camera.zoneAverageSpeed * conversion)}"
+    average_text = f"avg {round(camera.zoneAverageSpeed * conversion)}"
+    if in_zone and not camera.cameraAhead:
+      self._distance_text = average_text
       left = camera.zoneDistanceLeft
       self._zone_text = f"{left / 1000:.1f} km" if ui_state.is_metric else f"{left * CV.METER_TO_MILE:.1f} mi"
     elif camera.zoneMayContinue:
       self._distance_text = "zone?"
     else:
       self._distance_text = f"{round(camera.distance, -1):.0f} m" if ui_state.is_metric else f"{round(camera.distance * 3.28084, -2):.0f} ft"
+      self._zone_text = average_text if in_zone else ""
     self._overspeed = camera.overspeed
 
   def _draw_centered(self, text: str, size: int, center: rl.Vector2, color: rl.Color) -> None:
