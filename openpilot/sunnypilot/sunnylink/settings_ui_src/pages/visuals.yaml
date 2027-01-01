@@ -107,6 +107,12 @@ sections:
     description: 'A chime and on-screen alert will play when you are stopped, and the vehicle in front of you start moving.
       On-screen visual alert is only available on comma 3X. Note: This chime is only designed as a notification. It is the
       driver''s responsibility to observe their environment and make decisions accordingly.'
+  - key: SpeedCameraAlerts
+    widget: toggle
+    title: Speed Camera Alerts (Taiwan)
+    description: 'A chime and on-screen alert will play when a known fixed speed camera is ahead, and again when you are still
+      above its limit. Some cameras are missing, and mobile ones are never included. Note: This does not slow the car down.
+      It is the driver''s responsibility to observe the speed limit.'
   - key: RainbowMode
     widget: toggle
     title: Tesla Rainbow Mode

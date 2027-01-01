@@ -25,6 +25,9 @@ class DrivingLayoutMici(NavScroller):
                                  description="Warn when you drift across a detected lane line.\n" +
                                              "Only above 31 mph (50 km/h), with no turn signal.")
     always_on_dm_toggle = BigParamControl("always-on driver monitor", "AlwaysOnDM", description="Monitor the driver even when sunnypilot is not engaged.")
+    speed_camera_toggle = BigParamControl("speed camera alerts", "SpeedCameraAlerts",
+                                          description="Warn about fixed speed cameras ahead, in Taiwan only.\n" +
+                                                      "Some are missing, and mobile ones are never included.")
     enable_openpilot = BigParamControl("enable sunnypilot", "OpenpilotEnabledToggle", toggle_callback=restart_needed_callback,
                                        description="Enable to use sunnypilot driver assistance.\n" +
                                                    "Disable to use your car's stock driver assistance.")
@@ -35,6 +38,7 @@ class DrivingLayoutMici(NavScroller):
       self._initial_cruise_speed,
       always_on_dm_toggle,
       ldw_toggle,
+      speed_camera_toggle,
       enable_openpilot,
     ])
 
@@ -42,6 +46,7 @@ class DrivingLayoutMici(NavScroller):
     self._refresh_toggles = (
       ("IsLdwEnabled", ldw_toggle),
       ("AlwaysOnDM", always_on_dm_toggle),
+      ("SpeedCameraAlerts", speed_camera_toggle),
       ("OpenpilotEnabledToggle", enable_openpilot),
     )
 

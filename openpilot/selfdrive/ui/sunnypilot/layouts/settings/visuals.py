@@ -72,6 +72,13 @@ class VisualsLayout(Widget):
            "It is the driver's responsibility to observe their environment and make decisions accordingly."),
         None,
       ),
+      "SpeedCameraAlerts": (
+        lambda: tr("Speed Camera Alerts (Taiwan)"),
+        tr("A chime and on-screen alert will play when a known fixed speed camera is ahead, and again when you are still above its limit." +
+           "<br>Some cameras are missing, and mobile ones are never included. " +
+           "Note: This does not slow the car down. It is the driver's responsibility to observe the speed limit."),
+        None,
+      ),
       "TrueVEgoUI": (
         lambda: tr("Speedometer: Always Display True Speed"),
         tr("For applicable vehicles, always display the true vehicle current speed from wheel speed sensors."),

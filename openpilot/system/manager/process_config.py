@@ -97,6 +97,9 @@ def is_stock_model(started, params, CP: car.CarParams) -> bool:
 def mapd_ready(started: bool, params: Params, CP: car.CarParams) -> bool:
   return bool(os.path.exists(Paths.mapd_root()))
 
+def speed_camera_alerts(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and params.get_bool("SpeedCameraAlerts")
+
 def bluetooth_ready(started: bool, params: Params, CP: car.CarParams) -> bool:
   if not params.get_bool("BluetoothAllowed"):
     # once more after Bluetooth is turned off, to release the adapter it keeps attached between uses
@@ -192,6 +195,7 @@ procs += [
   PythonProcess("mapd_manager", "openpilot.sunnypilot.mapd.mapd_manager", always_run),
 
   PythonProcess("gps_fuser", "openpilot.sunnypilot.selfdrive.locationd.gps_fuser", only_onroad),
+  PythonProcess("speed_camerad", "openpilot.sunnypilot.speed_camera.speed_camerad", speed_camera_alerts),
 
   PythonProcess("bluetooth_manager", "openpilot.sunnypilot.system.ble.bluetooth_manager", bluetooth_ready, enabled=not PC),
 ]
