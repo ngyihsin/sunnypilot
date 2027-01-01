@@ -13,19 +13,21 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import custom
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP, ET, speed_camera_ahead_alert
-from openpilot.sunnypilot.speed_camera.database import CameraDatabase
+from openpilot.sunnypilot.speed_camera.database import CameraDatabase, Confidence
 from openpilot.sunnypilot.speed_camera.speed_camerad import SpeedCamerad
-from openpilot.sunnypilot.speed_camera.tracker import METERS_PER_DEG, CameraAlert, SpeedCameraTracker
-from openpilot.sunnypilot.speed_camera.update_data import build_carriageways, carriageway_heading, convert, to_plane
+from openpilot.sunnypilot.speed_camera.tracker import METERS_PER_DEG, CameraAlert, CameraState, SpeedCameraTracker
+from openpilot.sunnypilot.speed_camera.update_data import add_official_list, build_carriageways, carriageway_heading, convert, drop_duplicates, to_plane
 
 LAT, LON = 24.0, 121.0
 DT = 0.2
 EventNameSP = custom.OnroadEventSP.EventName
 
 
-def site(north=0., east=0., limit=60, heading: float | str = "", avg_zone=0, freeway=0, exact=0):
+def site(north=0., east=0., limit=60, heading: float | str = "", avg_zone=0, freeway=0, exact=0, confidence=2, zone_end=None, zone_length=""):
   return {
     "id": f"{north}_{east}_{heading}", "limit_kph": limit, "heading_deg": heading, "heading_exact": exact, "avg_zone": avg_zone, "freeway": freeway,
+    "confidence": confidence, "zone_length": zone_length,
+    "zone_end_latitude": "" if zone_end is None else LAT + zone_end / METERS_PER_DEG, "zone_end_longitude": "" if zone_end is None else LON,
     "latitude": LAT + north / METERS_PER_DEG,
     "longitude": LON + east / (METERS_PER_DEG * math.cos(math.radians(LAT))),
   }
@@ -152,6 +154,56 @@ class TestTracker(OpenpilotTestCase):
     assert not any(s.camera_ahead for _, s in after)
     assert not any(s.zone_may_continue for _, s in drive(make(site(limit=60)), 70))
 
+  def test_confidence(self):
+    for confidence, ahead, overspeed in ((Confidence.sign, 0, 0), (Confidence.announce, 1, 0), (Confidence.full, 1, 1)):
+      log = drive(make(site(limit=50, confidence=confidence)), 60)
+      assert any(s.camera_ahead for _, s in log)
+      assert (count_alerts(log, CameraAlert.ahead), count_alerts(log, CameraAlert.overspeed)) == (ahead, overspeed)
+
+  def test_sign_only_site_does_not_hide_a_camera(self):
+    log = drive(make(site(limit=60), site(north=-120., limit=40, confidence=0), site(north=-290., limit=40, confidence=0)), 65)
+    first = next(n for n, s in log if s.alert == CameraAlert.ahead)
+    assert abs(-first - 397.) < 15.
+    assert all(s.limit_kph == 60 for n, s in log if s.camera_ahead and n >= first)
+    assert min(n for n, s in log if s.alert == CameraAlert.overspeed) < -90.
+
+  def zone(self):
+    return make(site(limit=60, heading=0, avg_zone=1, zone_end=2000., zone_length=2000))
+
+  def test_average_speed_in_zone(self):
+    tracker = self.zone()
+    log = drive(tracker, 54, end=1000.)
+    assert next(s for _, s in log if s.camera_ahead).zone_distance_left == 2000.
+    log += drive(tracker, 90, start=1000., end=2500., t0=(2000. / 15.))
+    at = {n: next(s for m, s in log if m >= n) for n in (-10., 20., 900., 1900., 2100.)}
+    assert at[-10.].camera_ahead and not at[-10.].zone_average
+    assert abs(at[900.].zone_average * 3.6 - 54.) < 0.5 and not at[900.].overspeed
+    assert abs(at[900.].zone_distance_left - 1100.) < 20.
+    assert abs(at[1900.].zone_average * 3.6 - 1900. / (1000. / 54. + 900. / 90.)) < 1.
+    assert at[1900.].overspeed
+    assert at[2100.] == CameraState()
+
+  def test_zone_from_the_other_end(self):
+    assert not any(s.camera_ahead or s.zone_average for _, s in drive(self.zone(), 60, start=2500., end=-500., heading=180.))
+
+  def test_zone_ends_when_taking_another_road(self):
+    tracker = self.zone()
+    drive(tracker, 60, start=-300., end=200.)
+    v = 60 / 3.6
+    east = [k * DT * v for k in range(700)]
+    states = [tracker.update(200. + k * DT, LAT + 200. / METERS_PER_DEG, LON + e / (METERS_PER_DEG * math.cos(math.radians(LAT))), 90., v)
+              for k, e in enumerate(east)]
+    gone = next(e for e, s in zip(east, states, strict=True) if not s.zone_average)
+    assert gone < 1200.
+
+  def test_zone_goes_on_without_position(self):
+    tracker = self.zone()
+    log = drive(tracker, 60, start=-300., end=500.)
+    t = len(log) * DT
+    states = [tracker.update_without_position(t + k * DT, 60 / 3.6) for k in range(600)]
+    assert abs(states[240].zone_average * 3.6 - 60.) < 0.5 and abs(states[240].zone_distance_left - 700.) < 20.
+    assert states[-1] == CameraState()
+
   def test_next_camera_is_announced(self):
     log = drive(make(site(north=-400.), site(north=200., limit=50)), 48)
     assert count_alerts(log, CameraAlert.ahead) == 2
@@ -221,6 +273,19 @@ class TestCamerad(OpenpilotTestCase):
       am.process_alerts(1, set())
       assert am.current_alert.alert_text_1 == steer.alert_text_1
 
+  def test_zone_message(self):
+    zone = {"limit": 60, "heading": 0, "avg_zone": 1, "zone_end": 2000., "zone_length": 2000}
+    camerad = self.camerad(**zone)
+    assert camerad.update(0., self.gps(-20.), True).speedCameraSP.zoneDistanceLeft == 2000.
+    camerad.update(2., self.gps(20.), True)
+    camera = camerad.update(12., self.gps(220.), True).speedCameraSP
+    assert abs(camera.zoneAverageSpeed - 20.) < 0.1 and abs(camera.zoneDistanceLeft - 1800.) < 1. and camera.overspeed
+    # a tunnel: the speed of the car is enough
+    camera = camerad.update(22., self.gps(220.), False, v_ego=10.).speedCameraSP
+    assert abs(camera.zoneAverageSpeed - 15.) < 0.1 and abs(camera.zoneDistanceLeft - 1700.) < 1.
+    sm = {'speedCameraSP': self.camerad(**zone).update(0., self.gps(), True).speedCameraSP}
+    assert speed_camera_ahead_alert(None, None, cast(Any, sm), True, 0, None).alert_text_2 == "200 m ahead, 2.0 km long"
+
   def test_raw_heading_is_ignored_when_slow(self):
     camerad = self.camerad()
     assert camerad.update(0., self.gps(fused=False), True).speedCameraSP.cameraAhead
@@ -238,6 +303,26 @@ class TestCamerad(OpenpilotTestCase):
 
 
 class TestData(OpenpilotTestCase):
+  def test_every_site_makes_a_message(self):
+    # past every site, below and over its limit, and into every zone
+    db = CameraDatabase.load()
+    camerad = SpeedCamerad(db)
+    t, zones = 0., 0
+    for i in range(len(db)):
+      heading = 0. if np.isnan(db.heading_deg[i]) else float(db.heading_deg[i])
+      for speed in (max(db.limit_kph[i] - 5., 30.) / 3.6, max(db.limit_kph[i] + 10., 30.) / 3.6):
+        for d in (-180., -5., 15., 40.):
+          t += 1.
+          h = math.radians(heading)
+          latitude = db.latitude[i] + d * math.cos(h) / METERS_PER_DEG
+          longitude = db.longitude[i] + d * math.sin(h) / METERS_PER_DEG / math.cos(math.radians(latitude))
+          gps = TestCamerad.gps(latitude=float(latitude), longitude=float(longitude), speed=float(speed), bearingDeg=heading)
+          camera = camerad.update(t, gps, True).speedCameraSP
+          assert camera.cameraAhead or d > -180., db.ids[i]
+          zones += camera.zoneAverageSpeed > 0
+        t += 100.
+    assert zones > 20
+
   def test_bundled_data(self):
     db = CameraDatabase.load()
     assert len(db) > 1500 and len(set(db.ids)) == len(db)
@@ -245,6 +330,11 @@ class TestData(OpenpilotTestCase):
     assert np.all((db.limit_kph >= 0) & (db.limit_kph <= 110))
     known = db.heading_deg[~np.isnan(db.heading_deg)]
     assert np.all((known >= 0) & (known < 360))
+    zone = db.zone_length > 0
+    assert zone.sum() > 20 and np.all(db.avg_zone[zone]) and np.array_equal(zone, ~np.isnan(db.zone_end_latitude))
+    straight = np.hypot(*(to_plane(db.latitude, db.longitude) - to_plane(db.zone_end_latitude, db.zone_end_longitude))[zone].T)
+    assert np.all(straight < db.zone_length[zone] * 1.1)
+    assert all(c == Confidence.sign for i, c in zip(db.ids, db.confidence, strict=True) if i.startswith("osm_"))
 
   def test_convert(self):
     c = {"id": "a", "lat": 24., "lon": 121., "limit_kph": 50, "bearing_deg": 90., "type": 1, "source": "tw_npa", "freeway": False}
@@ -260,7 +350,36 @@ class TestData(OpenpilotTestCase):
                     c | osm | north(200.) | {"id": "osm_same"}, c | osm | north(200.) | {"id": "osm_unknown", "limit_kph": 0},
                     c | osm | north(80.) | {"id": "osm_old_limit", "limit_kph": 70},
                     c | osm | north(200.) | {"id": "osm_other", "limit_kph": 70}, c | osm | north(400.) | {"id": "osm_far"}])
-    assert [r["id"] for r in rows] == ["npa_a", "osm_far", "osm_other"]
+    assert [r["id"] for r in drop_duplicates(rows)] == ["npa_a", "osm_other", "osm_far"]
+
+  def test_official_list(self):
+    def npa(i, north, **kwargs):
+      return {"id": f"npa_{i}", "lat": 24. + north / METERS_PER_DEG, "lon": 121., "limit_kph": 50, "bearing_deg": -1., "type": 1, "source": "tw_npa",
+              "freeway": False} | kwargs
+
+    def official(i, north, to=None, **kwargs):
+      return {"id": f"tw-{i}", "kind": "speed", "items": ["speed"], "lat": 24. + north / METERS_PER_DEG, "lng": 121., "limit": 50, "address": i,
+              "status": "official", "dir": {"way": "unknown" if to is None else "one", "to": [] if to is None else [to]}} | kwargs
+
+    def county(north, limit, text=""):
+      return {"file": "c.csv", "position": to_plane(24. + north / METERS_PER_DEG, 121.), "limit_kph": limit, "text": text}
+
+    zone = {"start": [24.2, 121.], "end": [24.22, 121.], "length": 2300., "ends_checked": True, "poles": [{"lat": 24.2, "lng": 121., "limit": 60}]}
+    points = [official("same", 0.), official("heading", 1000., to=90), official("county", 2000., limit=70), official("unsettled", 3000., limit=40),
+              official("corrected", 4000., limit=60), official("contradiction", 5000., limit=60), official("opposite", 6000., to=180),
+              official("new", 7000., to=10), official("unconfirmed", 8000.), official("pending", 9000., status="pending"),
+              official("red", 10000., kind="enforcement", items=["red"]), official("zone", 0., lat=24.2, kind="zone", items=["average"], zone=zone, limit=None)]
+    rows = convert([npa(k, k * 1000.) for k in range(6)] + [npa(6, 6000., bearing_deg=0.), npa("zone", 0., lat=24.2, type=2)])
+    rows, report = add_official_list(rows, points, {"corrected": (60, "new list"), "contradiction": (60, "new list")},
+                                     [county(2000., 70), county(5000., 50), county(7000., 50), county(99., 90, "other")], [])
+    got = {r["id"]: r for r in rows}
+    assert [got[f"npa_{k}"]["limit_kph"] for k in range(6)] == [50, 50, 70, 40, 60, 50]
+    assert got["npa_1"]["heading_deg"] == 90 and got["npa_6"]["heading_deg"] == ""
+    assert got["tw-new"]["confidence"] == Confidence.full and got["tw-unconfirmed"]["confidence"] == Confidence.announce
+    assert not {"tw-pending", "tw-red", "npa_zone"} & set(got)
+    z = got["tw-zone"]
+    assert (z["limit_kph"], z["heading_deg"], z["zone_length"], z["zone_end_latitude"]) == (50, 0, 2300, "24.220000")
+    assert {r["what"] for r in report} == {"limit", "heading", "added", "zone"}
 
   def test_carriageway_heading(self):
     # a route that goes south overall, but due west at the camera. Traffic drives on the right, so southbound is the northern one here.

@@ -36,7 +36,7 @@ class SpeedCamerad:
     self.heading: float | None = None
     self.position_ok_t: float | None = None
 
-  def update(self, t: float, gps, gps_valid: bool):
+  def update(self, t: float, gps, gps_valid: bool, v_ego: float = 0.):
     # The raw qcom fix has no horizontal accuracy, which reads as 0. It can be hundreds of meters off.
     position_ok = gps_valid and gps.hasFix and 0. < gps.horizontalAccuracy < MAX_POSITION_ERROR
     if position_ok or self.position_ok_t is None:
@@ -49,6 +49,8 @@ class SpeedCamerad:
     state = CameraState()
     if position_ok and self.heading is not None:
       state = self.tracker.update(t, gps.latitude, gps.longitude, self.heading, gps.speed)
+    elif not position_ok:
+      state = self.tracker.update_without_position(t, v_ego)
 
     self.events.clear()
     if state.alert in ALERT_EVENTS:
@@ -62,13 +64,15 @@ class SpeedCamerad:
     camera.averageSpeedZone = state.avg_zone
     camera.overspeed = state.overspeed
     camera.zoneMayContinue = state.zone_may_continue
+    camera.zoneDistanceLeft = state.zone_distance_left
+    camera.zoneAverageSpeed = state.zone_average
     camera.paused = t - self.position_ok_t > PAUSED_DELAY  # such as in a long tunnel
     camera.events = self.events.to_msg()
     return msg
 
 
 def main():
-  sm = messaging.SubMaster(['gpsLocationSP'])
+  sm = messaging.SubMaster(['gpsLocationSP', 'carState'])
   pm = messaging.PubMaster(['speedCameraSP'])
   camerad = SpeedCamerad()
   rk = Ratekeeper(RATE, print_delay_threshold=None)
@@ -76,7 +80,7 @@ def main():
   while True:
     sm.update(0)
     gps_valid = sm.seen['gpsLocationSP'] and sm.alive['gpsLocationSP'] and sm.valid['gpsLocationSP']
-    pm.send('speedCameraSP', camerad.update(time.monotonic(), sm['gpsLocationSP'], gps_valid))
+    pm.send('speedCameraSP', camerad.update(time.monotonic(), sm['gpsLocationSP'], gps_valid, sm['carState'].vEgo))
     rk.keep_time()
 
 

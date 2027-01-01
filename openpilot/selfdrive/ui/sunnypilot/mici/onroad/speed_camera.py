@@ -34,6 +34,7 @@ class SpeedCameraIndicator:
     self._alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._limit_text = ""
     self._distance_text = ""
+    self._zone_text = ""
     self._overspeed = False
     self._paused = False
 
@@ -42,8 +43,9 @@ class SpeedCameraIndicator:
     camera = sm['speedCameraSP']
     alive = sm.alive['speedCameraSP']
     enabled = ui_state.started and ui_state.speed_camera_alerts
-    paused = enabled and (camera.paused or not alive) and time.monotonic() - ui_state.started_time > STARTUP_TIME
-    visible = paused or (ui_state.started and alive and (camera.cameraAhead or camera.zoneMayContinue))
+    in_zone = alive and camera.zoneAverageSpeed > 0
+    paused = enabled and not in_zone and (camera.paused or not alive) and time.monotonic() - ui_state.started_time > STARTUP_TIME
+    visible = paused or (ui_state.started and alive and (camera.cameraAhead or in_zone or camera.zoneMayContinue))
     self._alpha_filter.update(1.0 if visible and can_draw else 0.0)
     if not visible:
       return  # keep the last text while fading out
@@ -51,7 +53,12 @@ class SpeedCameraIndicator:
 
     conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     self._limit_text = str(round(camera.speedLimit * conversion)) if camera.speedLimit > 0 else "!"
-    if camera.zoneMayContinue:
+    self._zone_text = ""
+    if in_zone:
+      self._distance_text = f"avg {round(camera.zoneAverageSpeed * conversion)}"
+      left = camera.zoneDistanceLeft
+      self._zone_text = f"{left / 1000:.1f} km" if ui_state.is_metric else f"{left * CV.METER_TO_MILE:.1f} mi"
+    elif camera.zoneMayContinue:
       self._distance_text = "zone?"
     else:
       self._distance_text = f"{round(camera.distance, -1):.0f} m" if ui_state.is_metric else f"{round(camera.distance * 3.28084, -2):.0f} ft"
@@ -80,3 +87,5 @@ class SpeedCameraIndicator:
     below = rl.Vector2(center.x, center.y + SIGN_RADIUS + DISTANCE_FONT_SIZE / 2 + 4)
     self._draw_centered(self._distance_text, DISTANCE_FONT_SIZE, rl.Vector2(below.x + 2, below.y + 2), rl.fade(rl.BLACK, alpha * 0.6))
     self._draw_centered(self._distance_text, DISTANCE_FONT_SIZE, below, rl.fade(ORANGE if self._overspeed else rl.WHITE, alpha))
+    if self._zone_text:
+      self._draw_centered(self._zone_text, DISTANCE_FONT_SIZE, rl.Vector2(below.x, below.y + DISTANCE_FONT_SIZE), rl.fade(rl.WHITE, alpha * 0.8))

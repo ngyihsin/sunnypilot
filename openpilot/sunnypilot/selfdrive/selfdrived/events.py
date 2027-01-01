@@ -82,12 +82,20 @@ def speed_camera_text(sm: messaging.SubMaster, metric: bool) -> str:
   return text
 
 
+def speed_camera_zone_text(camera, metric: bool) -> str:
+  if not camera.averageSpeedZone:
+    return ""
+  if camera.zoneDistanceLeft <= 0:
+    return ", may go on"
+  return f", {camera.zoneDistanceLeft / 1000:.1f} km long" if metric else f", {camera.zoneDistanceLeft * CV.METER_TO_MILE:.1f} mi long"
+
+
 def speed_camera_ahead_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   camera = sm['speedCameraSP']
   distance = f"{round(camera.distance, -1):.0f} m ahead" if metric else f"{round(camera.distance * 3.28084, -2):.0f} ft ahead"
   return Alert(
     speed_camera_text(sm, metric),
-    f"{distance}, may go on" if camera.averageSpeedZone else distance,
+    distance + speed_camera_zone_text(camera, metric),
     AlertStatus.normal, AlertSize.mid,
     Priority.LOWER, VisualAlert.none, AudibleAlertSP.promptSingleHigh, .5)
 
