@@ -73,6 +73,31 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleLow, .1)
 
 
+def speed_camera_text(sm: messaging.SubMaster, metric: bool) -> str:
+  camera = sm['speedCameraSP']
+  text = "Average Speed Zone" if camera.averageSpeedZone else "Speed Camera"
+  if camera.speedLimit > 0:
+    text += f" {round(camera.speedLimit * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH))} {'km/h' if metric else 'mph'}"
+  return text
+
+
+def speed_camera_ahead_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  distance = sm['speedCameraSP'].distance
+  return Alert(
+    speed_camera_text(sm, metric),
+    f"{round(distance, -1):.0f} m ahead" if metric else f"{round(distance * 3.28084, -2):.0f} ft ahead",
+    AlertStatus.normal, AlertSize.mid,
+    Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleHigh, .5)
+
+
+def speed_camera_overspeed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  return Alert(
+    "Slow Down",
+    speed_camera_text(sm, metric),
+    AlertStatus.userPrompt, AlertSize.mid,
+    Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .5)
+
+
 class EventsSP(EventsBase):
   def __init__(self):
     super().__init__()
@@ -255,5 +280,13 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "",
       AlertStatus.normal, AlertSize.small,
       Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 2.),
+  },
+
+  EventNameSP.speedCameraAhead: {
+    ET.PERMANENT: speed_camera_ahead_alert,
+  },
+
+  EventNameSP.speedCameraOverspeed: {
+    ET.PERMANENT: speed_camera_overspeed_alert,
   },
 }

@@ -360,6 +360,8 @@ struct OnroadEventSP @0xda96579883444c35 {
     e2eChime @23;
     laneChangeRoadEdge @24;
     bigModelReady @25;
+    speedCameraAhead @26;
+    speedCameraOverspeed @27;
   }
 }
 
@@ -519,5 +521,11 @@ struct CustomReserved17 @0xa30662f84033036c {
 struct CustomReserved18 @0xc86a3d38d13eb3ef {
 }
 
-struct CustomReserved19 @0xa4f1eb3323f5f582 {
+struct SpeedCameraSP @0xa4f1eb3323f5f582 {
+  cameraAhead @0 :Bool;
+  distance @1 :Float32;  # m, straight line
+  speedLimit @2 :Float32;  # m/s, 0 when unknown
+  averageSpeedZone @3 :Bool;
+  overspeed @4 :Bool;
+  events @5 :List(OnroadEventSP.Event);
 }
