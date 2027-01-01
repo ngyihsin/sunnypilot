@@ -6,25 +6,33 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 """
-Rebuilds data/taiwan.csv from the daily export of https://github.com/herizon1054/opview-osm
-(National Police Agency open data, already cleaned up, plus OpenStreetMap). Run it on a PC and commit the result.
+Rebuilds data/taiwan.csv. Run it on a PC and commit the result. It compares these sources site by site:
+- the daily export of https://github.com/herizon1054/opview-osm: National Police Agency (NPA) open data, already cleaned up,
+  plus OpenStreetMap
+- https://github.com/shuili1013/Pamogug: the lists of the NPA, the freeway police and the counties, merged. Only its data is used:
+  patch/patches/src/main/resources/tw_points/official.points and patch/tools/camera_points/corrections.json
+- the original files of the freeway police and the counties from data.gov.tw (csv), to settle what the two disagree on
 
 The roads are an Overpass export ("out geom") of the freeways and expressways: way[highway~"^(motorway|trunk)$"][oneway=yes].
 They turn nominal directions such as "southbound" into the heading of the carriageway at the camera.
 
-Usage: update_data.py [--cameras tw_cameras.json.gz] --roads roads.json [roads.json ...]
+Usage: update_data.py [--cameras tw_cameras.json.gz] --roads roads.json [...] --points official.points --corrections corrections.json
+                      --county county.csv [...] [--report report.csv]
 """
 import argparse
 import csv
 import gzip
+import io
 import json
 import math
+import os
+import re
 import urllib.request
 from collections import defaultdict
 
 import numpy as np
 
-from openpilot.sunnypilot.speed_camera.database import DATA_PATH, FIELDS
+from openpilot.sunnypilot.speed_camera.database import DATA_PATH, FIELDS, Confidence
 from openpilot.sunnypilot.speed_camera.tracker import METERS_PER_DEG, heading_error
 
 URL = "https://github.com/herizon1054/opview-osm/releases/download/cameras/tw_cameras.json.gz"
@@ -35,6 +43,11 @@ REFERENCE_LATITUDE = 24.0
 MIN_ROUTE_LENGTH = 5000.0  # m, shorter pieces don't tell which way the route goes
 SNAP_DISTANCE = 60.0  # m
 HEADING_BASE = 50.0  # m, on both sides of the camera
+
+SAME_POLE_DISTANCE = 15.0  # m, between the records of two lists
+MATCH_DISTANCE = 100.0  # m, a site this close is not a new one
+CONFIRM_DISTANCE = 60.0  # m
+FREEWAY = re.compile(r"國道|高速公路|快速道路|快速公路")
 
 DUPLICATE_DISTANCE = 100.0  # m
 DUPLICATE_DISTANCE_SAME_LIMIT = 250.0  # m, also when OSM has no limit
@@ -112,6 +125,7 @@ def drop_duplicates(rows: list[dict]) -> list[dict]:
 
 
 def convert(cameras: list[dict], carriageways: list[np.ndarray] | None = None) -> list[dict]:
+  """The NPA and OSM sites of opview-osm"""
   rows = []
   for c in cameras:
     lat, lon = float(c["lat"]), float(c["lon"])
@@ -129,14 +143,141 @@ def convert(cameras: list[dict], carriageways: list[np.ndarray] | None = None) -
       "heading_exact": int(exact is not None),
       "avg_zone": int(c["type"] == 2),
       "freeway": int(c["freeway"]),
+      "confidence": int(Confidence.full if c["source"] == "tw_npa" else Confidence.sign),
+      "zone_end_latitude": "", "zone_end_longitude": "", "zone_length": "",
     })
-  return sorted(drop_duplicates(rows), key=lambda r: r["id"])
+  return rows
+
+
+def read_county_files(paths: list[str]) -> list[dict]:
+  """Sites with a speed limit from the original files. Every agency names its columns differently, so look at the values."""
+  sites = []
+  for path in paths:
+    with open(path, "rb") as f:
+      raw = f.read()
+    try:
+      text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+      text = raw.decode("cp950", errors="replace")
+    for row in csv.DictReader(io.StringIO(text)):
+      values = {k: v.strip() for k, v in row.items() if k and isinstance(v, str)}
+      numbers = [float(v) for v in values.values() if re.fullmatch(r"\d{2,3}\.\d{3,}", v)]
+      lat = next((n for n in numbers if BOUNDS[0][0] < n < BOUNDS[0][1]), None)
+      lon = next((n for n in numbers if BOUNDS[1][0] < n < BOUNDS[1][1]), None)
+      limit = next((re.search(r"\d{2,3}", v) for k, v in values.items() if "速限" in k or "limit" in k.lower()), None)
+      if lat is not None and lon is not None and limit:
+        sites.append({"file": os.path.basename(path), "position": to_plane(lat, lon), "limit_kph": int(limit.group()), "text": " ".join(values.values())})
+  return sites
+
+
+def normal_address(address: str) -> str:
+  return re.sub(r"[\s()（）,，、]", "", address).replace("臺", "台")
+
+
+def county_limit(position: np.ndarray, address: str, county: list[dict], corrections: dict[str, tuple[int, str]]) -> tuple[int, str] | None:
+  """The limit that the county or the freeway police list for this site, and where that is from. None if they disagree too."""
+  found = {(s["limit_kph"], s["file"]) for s in county
+           if np.hypot(*(s["position"] - position)) < CONFIRM_DISTANCE or normal_address(address) in normal_address(s["text"])}
+  if address in corrections:
+    found.add(corrections[address])
+  return min(found) if len({limit for limit, _ in found}) == 1 else None
+
+
+def add_official_list(rows: list[dict], points: list[dict], corrections: dict[str, tuple[int, str]], county: list[dict],
+                      carriageways: list[np.ndarray]) -> tuple[list[dict], list[dict]]:
+  """Merges the official lists into the rows. Returns them and a report of what was changed or can't be confirmed."""
+  report = []
+
+  def note(row_id: str, what: str, old, new, source: str, address: str) -> None:
+    report.append({"id": row_id, "what": what, "old": old, "new": new, "source": source, "address": address})
+
+  def in_force(p: dict) -> bool:
+    return p["status"] != "pending" and bool({"speed", "average"} & set(p["items"]) or p["kind"] in ("speed", "zone"))
+
+  points = [p for p in points if in_force(p)]
+  zones = [p for p in points if p["kind"] == "zone" and p["zone"].get("ends_checked")]
+  singles = [p for p in points if p not in zones]
+  positions = to_plane([p["lat"] for p in singles], [p["lng"] for p in singles])
+  poles = to_plane([q["lat"] for z in zones for q in z["zone"]["poles"]], [q["lng"] for z in zones for q in z["zone"]["poles"]])
+  pole_limits = [q.get("limit") for z in zones for q in z["zone"]["poles"]]
+  merged, zone_limits = [], defaultdict(set)
+
+  for row in rows:
+    here = to_plane(float(row["latitude"]), float(row["longitude"]))
+    if row["id"].startswith("osm_"):
+      merged.append(row)
+      continue
+    if row["avg_zone"] and len(poles):
+      dist = np.hypot(*(poles - here).T)
+      if dist.min() < MATCH_DISTANCE:  # replaced by the zone with both ends
+        zone_limits[int(np.argmin(dist))].add(row["limit_kph"])
+        continue
+    dist = np.hypot(*(positions - here).T)
+    same = [singles[i] for i in np.flatnonzero(dist < SAME_POLE_DISTANCE)]
+    row = dict(row)
+
+    limits = {p["limit"] for p in same if p.get("limit")}
+    if limits and row["limit_kph"] not in limits:
+      address = same[0]["address"]
+      settled = county_limit(here, address, county, corrections)
+      new, source = settled if settled is not None else (min(limits | {row["limit_kph"]} - {0}), "lower of the two")
+      note(row["id"], "limit", row["limit_kph"], new, source, address)
+      row["limit_kph"] = new
+
+    headings = {p["dir"]["to"][0] if p["dir"]["way"] == "one" and p["dir"]["to"] else None for p in same}
+    known = [h for h in headings if h is not None]
+    if known and len(known) == len(headings):
+      if row["heading_deg"] == "" and len(known) == 1:
+        row["heading_deg"] = round(known[0]) % 360
+        note(row["id"], "heading", "", row["heading_deg"], "official list", same[0]["address"])
+      elif row["heading_deg"] != "" and not row["heading_exact"] and all(heading_error(h, row["heading_deg"]) > 90.0 for h in known):
+        note(row["id"], "heading", row["heading_deg"], "", "sources disagree, warn both directions", same[0]["address"])
+        row["heading_deg"] = ""
+    merged.append(row)
+
+  ours = [r for r in merged if not r["id"].startswith("osm_")]
+  our_positions = to_plane([float(r["latitude"]) for r in ours], [float(r["longitude"]) for r in ours])
+  for p, here in zip(singles, positions, strict=True):
+    if len(ours) and np.hypot(*(our_positions - here).T).min() < MATCH_DISTANCE:
+      continue
+    confirmed = any(np.hypot(*(s["position"] - here)) < CONFIRM_DISTANCE for s in county)
+    heading = p["dir"]["to"][0] if p["dir"]["way"] == "one" and p["dir"]["to"] else ""
+    exact = carriageway_heading(here, heading, carriageways) if heading != "" and FREEWAY.search(p["address"]) else None
+    merged.append({
+      "id": p["id"], "latitude": f"{p['lat']:.6f}", "longitude": f"{p['lng']:.6f}", "limit_kph": p.get("limit") or 0,
+      "heading_deg": round(heading if exact is None else exact) % 360 if heading != "" else "", "heading_exact": int(exact is not None),
+      "avg_zone": int(p["kind"] == "zone"), "freeway": int(bool(FREEWAY.search(p["address"]))),
+      "confidence": int(Confidence.full if confirmed and not p.get("active") else Confidence.announce),
+      "zone_end_latitude": "", "zone_end_longitude": "", "zone_length": "",
+    })
+    note(p["id"], "added", "", "confirmed" if confirmed else "not confirmed, announced only", "official list", p["address"])
+
+  first_pole = 0
+  for z in zones:
+    (lat, lon), (end_lat, end_lon) = z["zone"]["start"], z["zone"]["end"]
+    its_poles = range(first_pole, first_pole + len(z["zone"]["poles"]))
+    first_pole = its_poles.stop
+    limits = {z["limit"]} if z.get("limit") else {n for i in its_poles for n in (pole_limits[i], *zone_limits[i]) if n}
+    across = to_plane(end_lat, end_lon) - to_plane(lat, lon)
+    length = max(z["zone"]["length"], float(np.hypot(*across)))  # the published length can be a bit short for the positions
+    merged.append({
+      "id": z["id"], "latitude": f"{lat:.6f}", "longitude": f"{lon:.6f}", "limit_kph": min(limits, default=0),
+      "heading_deg": round(bearing(across)) % 360, "heading_exact": 0,
+      "avg_zone": 1, "freeway": int(bool(FREEWAY.search(z["address"]))), "confidence": int(Confidence.full),
+      "zone_end_latitude": f"{end_lat:.6f}", "zone_end_longitude": f"{end_lon:.6f}", "zone_length": round(length),
+    })
+    note(z["id"], "zone", "", f"{length:.0f} m", "official list", z["address"])
+  return merged, report
 
 
 def main():
   parser = argparse.ArgumentParser(description="Rebuild the bundled speed camera data")
   parser.add_argument("--cameras", help="local tw_cameras.json.gz, instead of downloading it")
   parser.add_argument("--roads", nargs="+", required=True, help="Overpass exports of the freeways and expressways")
+  parser.add_argument("--points", required=True, help="official.points of Pamogug")
+  parser.add_argument("--corrections", required=True, help="corrections.json of Pamogug")
+  parser.add_argument("--county", nargs="+", required=True, help="original csv files of the freeway police and the counties")
+  parser.add_argument("--report", help="write what was changed, added or can't be confirmed to this csv")
   args = parser.parse_args()
 
   if args.cameras:
@@ -152,7 +293,13 @@ def main():
       ways += json.load(f)["elements"]
 
   export = json.loads(gzip.decompress(raw))
-  rows = convert(export["cameras"], build_carriageways(ways))
+  carriageways = build_carriageways(ways)
+  with gzip.open(args.points) as f:
+    points = json.load(f)["points"]
+  with open(args.corrections, encoding="utf-8") as f:
+    corrections = {c["of"][3]: (int(c["limit"]), " ".join(c["sources"])) for c in json.load(f)["changes"] if c.get("limit") and c.get("sources")}
+  rows, report = add_official_list(convert(export["cameras"], carriageways), points, corrections, read_county_files(args.county), carriageways)
+  rows = sorted(drop_duplicates(rows), key=lambda r: r["id"])
   if len(rows) < MIN_SITES:
     raise SystemExit(f"only {len(rows)} sites, keeping the current data")
 
@@ -160,6 +307,11 @@ def main():
     writer = csv.DictWriter(f, FIELDS, lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
+  if args.report:
+    with open(args.report, "w", encoding="utf-8-sig", newline="") as f:
+      report_writer = csv.DictWriter(f, ("id", "what", "old", "new", "source", "address"), lineterminator="\n")
+      report_writer.writeheader()
+      report_writer.writerows(report)
   print(f"wrote {len(rows)} sites, {sum(r['heading_exact'] for r in rows)} with an exact heading, exported {export['generated_at']}")
 
 
