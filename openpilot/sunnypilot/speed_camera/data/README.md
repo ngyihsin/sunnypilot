@@ -10,6 +10,8 @@
 
 `npa_*` and `osm_*` were collected and cleaned up by [opview-osm](https://github.com/herizon1054/opview-osm). The lists were compared and modified:
 limits and directions of `npa_*` follow the county and freeway police lists where those differ, or the lower limit if that can't be settled.
+The direction at the start of a zone is from the kilometre signs of the provincial highways
+([交通部公路局省道里程坐標](https://data.gov.tw/dataset/7040), same license).
 The agencies do not endorse this project. Because of the OpenStreetMap rows,
 the file as a whole is available under ODbL 1.0.
 

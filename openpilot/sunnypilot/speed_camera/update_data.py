@@ -12,17 +12,19 @@ Rebuilds data/taiwan.csv. Run it on a PC and commit the result. It compares thes
 - https://github.com/shuili1013/Pamogug: the lists of the NPA, the freeway police and the counties, merged. Only its data is used:
   patch/patches/src/main/resources/tw_points/official.points and patch/tools/camera_points/corrections.json
 - the original files of the freeway police and the counties from data.gov.tw (csv), to settle what the two disagree on
+- the kilometre signs of the provincial highways (https://data.gov.tw/dataset/7040), for the direction of the road at the start of a zone
 
 The roads are an Overpass export ("out geom") of the freeways and expressways: way[highway~"^(motorway|trunk)$"][oneway=yes].
 They turn nominal directions such as "southbound" into the heading of the carriageway at the camera.
 
 Usage: update_data.py [--cameras tw_cameras.json.gz] --roads roads.json [...] --points official.points --corrections corrections.json
-                      --county county.csv [...] [--report report.csv]
+                      --county county.csv [...] --signs signs.csv [--report report.csv]
 """
 import argparse
 import csv
 import gzip
 import io
+import itertools
 import json
 import math
 import os
@@ -47,6 +49,9 @@ HEADING_BASE = 50.0  # m, on both sides of the camera
 SAME_POLE_DISTANCE = 15.0  # m, between the records of two lists
 MATCH_DISTANCE = 100.0  # m, a site this close is not a new one
 CONFIRM_DISTANCE = 60.0  # m
+SAME_ADDRESS_DISTANCE = 5000.0  # m, for one address in two lists. Street names repeat all over the country.
+SIGN_DISTANCE = 200.0  # m, from an end of a zone to the closest kilometre sign
+SIGN_SPACING = (150.0, 600.0)  # m, there is a sign every 100 m or every 500 m
 FREEWAY = re.compile(r"國道|高速公路|快速道路|快速公路")
 
 DUPLICATE_DISTANCE = 100.0  # m
@@ -89,11 +94,11 @@ def build_carriageways(ways: list[dict]) -> list[np.ndarray]:
   return lines
 
 
-def carriageway_heading(position: np.ndarray, nominal: float, lines: list[np.ndarray]) -> float | None:
-  """Heading at the camera, of the closest carriageway whose route goes in the nominal direction."""
+def carriageway_heading(position: np.ndarray, direction: float, lines: list[np.ndarray], local: bool = False) -> float | None:
+  """Heading at the camera, of the closest carriageway that goes in the direction: its route as a whole, or right there if local."""
   best, heading = SNAP_DISTANCE, None
   for line in lines:
-    if heading_error(np.array(bearing(line[-1] - line[0])), nominal) >= 90.0:
+    if not local and heading_error(np.array(bearing(line[-1] - line[0])), direction) >= 90.0:
       continue
     a, d = line[:-1], np.diff(line, axis=0)
     length = np.hypot(*d.T)
@@ -104,7 +109,9 @@ def carriageway_heading(position: np.ndarray, nominal: float, lines: list[np.nda
       along = np.r_[0.0, np.cumsum(length)]
       s = along[i] + u[i] * length[i]
       p = [np.array([np.interp(s + o, along, line[:, k]) for k in (0, 1)]) for o in (-HEADING_BASE, HEADING_BASE)]
-      best, heading = dist[i], bearing(p[1] - p[0])
+      here = bearing(p[1] - p[0])
+      if not local or heading_error(np.array(here), direction) < 90.0:
+        best, heading = dist[i], here
   return heading
 
 
@@ -174,19 +181,56 @@ def normal_address(address: str) -> str:
   return re.sub(r"[\s()（）,，、]", "", address).replace("臺", "台")
 
 
-def county_limit(position: np.ndarray, address: str, county: list[dict], corrections: dict[str, tuple[int, str]]) -> tuple[int, str] | None:
+def read_signs(path: str) -> dict[str, np.ndarray]:
+  """Kilometre signs of each provincial highway: (m along the road, east, north), in order"""
+  with open(path, encoding="cp950", errors="replace") as f:
+    rows = list(csv.DictReader(f))
+  signs = defaultdict(list)
+  for row in rows:
+    at = re.fullmatch(r"(\d+)K\+(\d+)", row["起點樁號"] or "")
+    try:
+      lat, lon = float(row["坐標-N-WGS84"]), float(row["坐標-E-WGS84"])
+    except (TypeError, ValueError):
+      continue
+    if at:
+      signs[row["公路編號"]].append((int(at[1]) * 1000 + int(at[2]), *to_plane(lat, lon)))
+  return {road: np.array(sorted(s)) for road, s in signs.items()}
+
+
+def road_heading(start: np.ndarray, end: np.ndarray, length: float, address: str, signs: dict[str, np.ndarray]) -> float | None:
+  """Direction of the road at the start of a zone. On a mountain road it has little to do with where the end is."""
+  road = re.search(r"台\d+[甲乙丙丁戊]?(?=線)", address.replace("臺", "台"))
+  if road is None or road.group() not in signs:
+    return None
+  at, positions = signs[road.group()][:, 0], signs[road.group()][:, 1:]
+  from_start, from_end = np.hypot(*(positions - start).T), np.hypot(*(positions - end).T)
+  i = int(np.argmin(from_start))
+  from_end = np.where(np.abs(at - at[i]) < length * 1.5, from_end, np.inf)  # some numbers are used twice
+  j = int(np.argmin(from_end))
+  if max(from_start[i], from_end[j]) > SIGN_DISTANCE or at[i] == at[j]:
+    return None
+  for spacing in SIGN_SPACING:
+    beside = (np.abs(at - at[i]) <= spacing) & (from_start < spacing + SIGN_DISTANCE)
+    if np.ptp(at[beside]) > spacing / 2:
+      slope = np.polyfit(at[beside] - at[i], positions[beside], 1)[0]
+      return bearing(slope * np.sign(at[j] - at[i]))
+  return None
+
+
+def county_limit(position: np.ndarray, address: str, county: list[dict], corrections: list[dict]) -> tuple[int, str] | None:
   """The limit that the county or the freeway police list for this site, and where that is from. None if they disagree too."""
   found = {(s["limit_kph"], s["file"]) for s in county
-           if np.hypot(*(s["position"] - position)) < CONFIRM_DISTANCE or normal_address(address) in normal_address(s["text"])}
-  if address in corrections:
-    found.add(corrections[address])
+           if (dist := np.hypot(*(s["position"] - position))) < CONFIRM_DISTANCE or
+           (dist < SAME_ADDRESS_DISTANCE and normal_address(address) in normal_address(s["text"]))}
+  found |= {(c["limit_kph"], c["file"]) for c in corrections
+            if c["text"] == address and np.hypot(*(c["position"] - position)) < SAME_ADDRESS_DISTANCE}
   return min(found) if len({limit for limit, _ in found}) == 1 else None
 
 
-def add_official_list(rows: list[dict], points: list[dict], corrections: dict[str, tuple[int, str]], county: list[dict],
-                      carriageways: list[np.ndarray]) -> tuple[list[dict], list[dict]]:
+def add_official_list(rows: list[dict], points: list[dict], corrections: list[dict], county: list[dict],
+                      carriageways: list[np.ndarray], signs: dict[str, np.ndarray]) -> tuple[list[dict], list[dict]]:
   """Merges the official lists into the rows. Returns them and a report of what was changed or can't be confirmed."""
-  report = []
+  report: list[dict] = []
 
   def note(row_id: str, what: str, old, new, source: str, address: str) -> None:
     report.append({"id": row_id, "what": what, "old": old, "new": new, "source": source, "address": address})
@@ -238,14 +282,27 @@ def add_official_list(rows: list[dict], points: list[dict], corrections: dict[st
   ours = [r for r in merged if not r["id"].startswith("osm_")]
   our_positions = to_plane([float(r["latitude"]) for r in ours], [float(r["longitude"]) for r in ours])
   for p, here in zip(singles, positions, strict=True):
-    if len(ours) and np.hypot(*(our_positions - here).T).min() < MATCH_DISTANCE:
-      continue
-    confirmed = any(np.hypot(*(s["position"] - here)) < CONFIRM_DISTANCE for s in county)
     heading = p["dir"]["to"][0] if p["dir"]["way"] == "one" and p["dir"]["to"] else ""
-    exact = carriageway_heading(here, heading, carriageways) if heading != "" and FREEWAY.search(p["address"]) else None
+    exact = None
+    if heading != "" and FREEWAY.search(p["address"]):
+      # a wide direction is a compass point from the text and nominal for the route, a narrower one was measured on the road
+      exact = carriageway_heading(here, heading, carriageways, local=p["dir"]["width"] < 135)
+    heading = heading if exact is None else exact  # the road can bend far from the nominal direction of the route
+    near = [r["heading_deg"] for r in itertools.compress(ours, np.hypot(*(our_positions - here).T) < MATCH_DISTANCE)] if ours else []
+    # a camera for the other direction is another one
+    if any(heading == "" or h == "" or heading_error(h, float(heading)) <= 90.0 for h in near):
+      continue
+    limit = p.get("limit") or 0
+    listed = {s["limit_kph"] for s in county if np.hypot(*(s["position"] - here)) < CONFIRM_DISTANCE}
+    confirmed = limit in listed
+    if listed and not confirmed:
+      settled = county_limit(here, p["address"], county, corrections)
+      new, source = settled if settled is not None else (min(listed | {limit} - {0}), "lower of the two")
+      note(p["id"], "limit", limit, new, source, p["address"])
+      limit = new
     merged.append({
-      "id": p["id"], "latitude": f"{p['lat']:.6f}", "longitude": f"{p['lng']:.6f}", "limit_kph": p.get("limit") or 0,
-      "heading_deg": round(heading if exact is None else exact) % 360 if heading != "" else "", "heading_exact": int(exact is not None),
+      "id": p["id"], "latitude": f"{p['lat']:.6f}", "longitude": f"{p['lng']:.6f}", "limit_kph": limit,
+      "heading_deg": round(heading) % 360 if heading != "" else "", "heading_exact": int(exact is not None),
       "avg_zone": int(p["kind"] == "zone"), "freeway": int(bool(FREEWAY.search(p["address"]))),
       "confidence": int(Confidence.full if confirmed and not p.get("active") else Confidence.announce),
       "zone_end_latitude": "", "zone_end_longitude": "", "zone_length": "",
@@ -260,13 +317,14 @@ def add_official_list(rows: list[dict], points: list[dict], corrections: dict[st
     limits = {z["limit"]} if z.get("limit") else {n for i in its_poles for n in (pole_limits[i], *zone_limits[i]) if n}
     across = to_plane(end_lat, end_lon) - to_plane(lat, lon)
     length = max(z["zone"]["length"], float(np.hypot(*across)))  # the published length can be a bit short for the positions
+    heading = road_heading(to_plane(lat, lon), to_plane(end_lat, end_lon), length, z["address"], signs)
     merged.append({
       "id": z["id"], "latitude": f"{lat:.6f}", "longitude": f"{lon:.6f}", "limit_kph": min(limits, default=0),
-      "heading_deg": round(bearing(across)) % 360, "heading_exact": 0,
+      "heading_deg": round(bearing(across) if heading is None else heading) % 360, "heading_exact": 0,
       "avg_zone": 1, "freeway": int(bool(FREEWAY.search(z["address"]))), "confidence": int(Confidence.full),
       "zone_end_latitude": f"{end_lat:.6f}", "zone_end_longitude": f"{end_lon:.6f}", "zone_length": round(length),
     })
-    note(z["id"], "zone", "", f"{length:.0f} m", "official list", z["address"])
+    note(z["id"], "zone", "", f"{length:.0f} m, heading {'of the road' if heading is not None else 'from start to end'}", "official list", z["address"])
   return merged, report
 
 
@@ -277,6 +335,7 @@ def main():
   parser.add_argument("--points", required=True, help="official.points of Pamogug")
   parser.add_argument("--corrections", required=True, help="corrections.json of Pamogug")
   parser.add_argument("--county", nargs="+", required=True, help="original csv files of the freeway police and the counties")
+  parser.add_argument("--signs", required=True, help="kilometre signs of the provincial highways (csv)")
   parser.add_argument("--report", help="write what was changed, added or can't be confirmed to this csv")
   args = parser.parse_args()
 
@@ -297,8 +356,11 @@ def main():
   with gzip.open(args.points) as f:
     points = json.load(f)["points"]
   with open(args.corrections, encoding="utf-8") as f:
-    corrections = {c["of"][3]: (int(c["limit"]), " ".join(c["sources"])) for c in json.load(f)["changes"] if c.get("limit") and c.get("sources")}
-  rows, report = add_official_list(convert(export["cameras"], carriageways), points, corrections, read_county_files(args.county), carriageways)
+    corrections = [{"file": " ".join(c["sources"]), "position": to_plane(float(c["of"][2]), float(c["of"][1])),
+                    "limit_kph": int(c["limit"]), "text": c["of"][3]}
+                   for c in json.load(f)["changes"] if c.get("limit") and c.get("sources")]
+  rows, report = add_official_list(convert(export["cameras"], carriageways), points, corrections, read_county_files(args.county), carriageways,
+                                   read_signs(args.signs))
   rows = sorted(drop_duplicates(rows), key=lambda r: r["id"])
   if len(rows) < MIN_SITES:
     raise SystemExit(f"only {len(rows)} sites, keeping the current data")

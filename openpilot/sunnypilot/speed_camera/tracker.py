@@ -5,7 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 
 import numpy as np
@@ -35,6 +35,9 @@ MAX_HEADING_ERROR = 75.0  # deg
 # Directions of freeways and of average speed zones are nominal for the whole route. Rather warn for both directions than for none.
 MAX_HEADING_ERROR_FREEWAY = 100.0  # deg
 
+# At the start of a zone itself the direction of the road is known better, and crossing traffic has to stay out
+MAX_HEADING_ERROR_ZONE_START = 80.0  # deg
+
 # Much faster than the limit of a city street may mean that the car is on the freeway above or next to it. Telling the driver
 # to slow down to 50 km/h there would be dangerous, so the camera is then only shown, without calling it overspeed.
 MAX_PLAUSIBLE_EXCESS = 20.0  # km/h
@@ -46,7 +49,11 @@ FORGET_PASSED_DISTANCE = 300.0  # m
 FORGET_TIME = 30.0  # s, a curve hides a site for less than this, going round the block takes longer
 TURNED_AWAY = 120.0  # deg, more than a curve in front of the camera
 ZONE_SLACK = 300.0  # m, for the published length of a zone and the position of its ends
+ZONE_WIDTH = 40.0  # m, to the side of the start of a zone
+MAX_BLIND_START = 200.0  # m, how far from the last position a zone can start without one
 ZONE_DISTANCE = 3000.0  # m, how long to show that an average speed zone may go on. Its real length is unknown.
+
+DROPOUT_TIME = 3.0  # s, how long to follow a site without a position
 
 AHEAD_ALERT_TIME = 4.0  # s
 OVERSPEED_ALERT_TIME = 3.0  # s
@@ -66,7 +73,8 @@ class CameraState:
   limit_kph: int = 0  # 0 when unknown
   avg_zone: bool = False
   overspeed: bool = False
-  zone_distance_left: float = 0.0  # m
+  zone_length: float = 0.0  # m, of the zone ahead, 0 when unknown
+  zone_distance_left: float = 0.0  # m, in the zone that the car is in
   zone_average: float = 0.0  # m/s
   zone_may_continue: bool = False  # passed the listed position of an average speed zone, the limit is still set
   alert: CameraAlert = CameraAlert.none
@@ -118,7 +126,12 @@ class SpeedCameraTracker:
     self._chimed = False  # for the current target
     self._zone: Zone | None = None
     self._open_zone: int | None = None  # average speed zone that the car may be in, without a known end
+    self._zone_ahead: int | None = None  # in the group
+    self._next_zone: tuple[int, float] | None = None  # the closest start ahead on this road, and how far it is
     self._prev_ahead: np.ndarray | None = None
+    self._target_distance = 0.0  # at the last position
+    self._t = self._fix_t = 0.0  # of the last update, and of the last position
+    self._blind_distance = 0.0  # m, driven since the last position
     self._announced: dict[int, Announcement] = {}
     self._ahead_until = -math.inf
     self._overspeed_until = -math.inf
@@ -136,19 +149,22 @@ class SpeedCameraTracker:
   def _was_announced(self, site: int, heading_deg: float, from_site: np.ndarray) -> bool:
     limits = self._db.limit_kph
     return any(from_site[i] < SAME_SITE_DISTANCE and (limits[i] == limits[site] or 0 in (limits[i], limits[site])) and
+               (self._db.avg_zone[i] or not self._db.avg_zone[site]) and  # an ordinary camera doesn't announce a zone
                heading_error(a.heading_deg, heading_deg) < 90.0 for i, a in self._announced.items())
 
   def _limit(self, v_kph: float) -> tuple[int, bool]:
     """Limit at the target, and whether the car is over it. The records of one camera can disagree, or leave the limit out."""
     known = [i for i in self._group if self._db.limit_kph[i] > 0]
-    best = max((self._db.confidence[i] for i in known), default=Confidence.sign)
-    known = [i for i in known if self._db.confidence[i] == best]
+    known = [i for i in known if self._db.confidence[i] >= Confidence.announce] or known
+    # a street camera next to the freeway must not replace the limit of the freeway
     plausible = [i for i in known if self._is_plausible(i, v_kph)]
-    limit = min((int(self._db.limit_kph[i]) for i in plausible or known), default=0)
-    return limit, bool(plausible and best == Confidence.full and limit < round(v_kph))
+    known = plausible or known
+    best = max((int(self._db.confidence[i]) for i in known), default=int(Confidence.sign))
+    limit = min((int(self._db.limit_kph[i]) for i in known if self._db.confidence[i] == best), default=0)
+    return limit, bool(plausible) and best == Confidence.full and limit < round(float(v_kph))
 
   def _is_plausible(self, site: int, v_kph: float) -> bool:
-    return bool(self._db.freeway[site]) or v_kph <= self._db.limit_kph[site] + MAX_PLAUSIBLE_EXCESS
+    return bool(self._db.freeway[site] or v_kph <= self._db.limit_kph[site] + MAX_PLAUSIBLE_EXCESS)
 
   def update(self, t: float, latitude: float, longitude: float, heading_deg: float, v_ego: float) -> CameraState:
     north, east = self._offsets(latitude, longitude)
@@ -165,16 +181,18 @@ class SpeedCameraTracker:
     # drop the followed site once it is passed or the car turned away
     if self._target is not None:
       i = self._target
-      passed = ahead[i] <= 0.0 and dist[i] < PASSED_DISTANCE
+      passed = ahead[i] <= 0.0 and dist[i] < PASSED_DISTANCE + self._blind_distance
       if passed:
         if i in self._announced:
           self._announced[i].passed = True
-        self._open_zone = i if self._db.avg_zone[i] and not self._db.zone_length[i] else None
+        self._open_zone = i if self._db.avg_zone[i] and not self._db.zone_length[i] and lateral[i] < ZONE_WIDTH else None
       if (passed or ahead[i] <= 0.0 or lateral[i] > CONE_FOLLOWED[0] + CONE_FOLLOWED[1] * ahead[i] or
           dist[i] > FORGET_DISTANCE or site_heading_error[i] > TURNED_AWAY):
         self._clear_target()
 
-    self._update_zone(t, latitude, longitude, heading_deg, v_ego, ahead, dist, ~(site_heading_error > self._max_heading_error))
+    self._update_zone(t, latitude, longitude, heading_deg, v_ego, ahead, lateral, site_heading_error)
+    self._t = self._fix_t = t
+    self._blind_distance = 0.0
 
     if v_ego >= MIN_SPEED:
       candidates = np.flatnonzero(in_sight & (dist < float(np.clip(v_ego * WARN_TIME, *WARN_DISTANCE))))
@@ -185,7 +203,8 @@ class SpeedCameraTracker:
 
         best = min(candidates.tolist(), key=order)
         if self._target is None or order(best) < order(self._target):
-          self._clear_target()
+          if best not in self._group:  # else it was announced with the group, so let that alert go on
+            self._clear_target()
           self._target = best
 
     v_kph = v_ego * CV.MS_TO_KPH
@@ -208,11 +227,25 @@ class SpeedCameraTracker:
       first = min(official, key=lambda k: dist[k])
       if not self._was_announced(first, heading_deg, self._distance_from(first, north, east)):
         self._ahead_until = t + AHEAD_ALERT_TIME
+    for k in official:  # a zone that came into view, or that only a camera with the same limit was announced for
+      if self._db.zone_length[k] and k not in self._announced and not self._was_announced(k, heading_deg, self._distance_from(k, north, east)):
+        self._ahead_until = t + AHEAD_ALERT_TIME
     for k in official:
       self._announced[k] = Announcement(t, heading_deg)
 
-    distance = float(dist[i])
-    limit_kph, overspeed = self._limit(v_kph)
+    # the start of an average speed zone can be right behind an ordinary camera, so look at the whole group
+    starts = [k for k in self._group if self._db.avg_zone[k] and ahead[k] > 0.0]
+    self._zone_ahead = min(starts, key=lambda k: (not self._db.zone_length[k], dist[k]), default=None)
+    self._target_distance = float(dist[i])
+    if self._only_sign_in_zone():
+      return self._zone_state()
+    return self._target_state(t, v_ego, self._target_distance)
+
+  def _only_sign_in_zone(self) -> bool:
+    return self._zone is not None and all(self._db.confidence[k] == Confidence.sign for k in self._group)
+
+  def _target_state(self, t: float, v_ego: float, distance: float) -> CameraState:
+    limit_kph, overspeed = self._limit(v_ego * CV.MS_TO_KPH)
     near = distance < float(np.clip(v_ego * NEAR_TIME, *NEAR_DISTANCE))
 
     if near and overspeed and t >= self._overspeed_next:
@@ -226,28 +259,60 @@ class SpeedCameraTracker:
     else:
       alert = CameraAlert.none
 
-    return CameraState(True, distance, limit_kph, bool(self._db.avg_zone[i]), overspeed,
-                       zone_distance_left=float(self._db.zone_length[i]), alert=alert)
+    state = CameraState(True, distance, limit_kph, self._zone_ahead is not None, overspeed,
+                        zone_length=float(self._db.zone_length[self._zone_ahead]) if self._zone_ahead is not None else 0.0, alert=alert)
+    if self._zone is not None:
+      same_limit = limit_kph == int(self._db.limit_kph[self._zone.site])
+      state = replace(state, zone_distance_left=self._zone.left, zone_average=self._zone.average,
+                      overspeed=overspeed or (same_limit and self._zone_overspeed()))
+    return state
 
   def update_without_position(self, t: float, v_ego: float) -> CameraState:
-    """Only an average speed zone can go on without a position, such as in a tunnel."""
-    self._clear_target()
-    self._prev_ahead = None
+    """Goes on by the speed of the car: a followed site for a moment, an average speed zone to its end, such as in a tunnel."""
+    self._blind_distance += v_ego * (t - self._t)
+    self._t = t
     if self._zone is not None:
       self._zone.advance(t, v_ego)
       if self._zone.travelled > self._zone.length + ZONE_SLACK:
         self._zone = None
+    if self._next_zone is not None and self._blind_distance >= self._next_zone[1]:
+      self._enter_zone(self._next_zone[0], t)
+      self._next_zone = None
+
+    if t - self._fix_t > DROPOUT_TIME:
+      self._clear_target()
+      self._prev_ahead = None
+    distance = self._target_distance - self._blind_distance
+    if self._target is not None and distance > 0.0 and not self._only_sign_in_zone():
+      return self._target_state(t, v_ego, distance)
     return self._zone_state() if self._zone is not None else CameraState()
 
   def _zone_state(self) -> CameraState:
     assert self._zone is not None
-    limit_kph = int(self._db.limit_kph[self._zone.site])
-    average = self._zone.average
-    return CameraState(limit_kph=limit_kph, avg_zone=True, overspeed=0 < limit_kph < round(average * CV.MS_TO_KPH),
-                       zone_distance_left=self._zone.left, zone_average=average)
+    return CameraState(limit_kph=int(self._db.limit_kph[self._zone.site]), avg_zone=True, overspeed=self._zone_overspeed(),
+                       zone_distance_left=self._zone.left, zone_average=self._zone.average)
+
+  def _zone_overspeed(self) -> bool:
+    assert self._zone is not None
+    limit_kph, average_kph = int(self._db.limit_kph[self._zone.site]), self._zone.average * CV.MS_TO_KPH
+    return 0 < limit_kph < round(average_kph) and self._is_plausible(self._zone.site, average_kph)
+
+  def _enter_zone(self, site: int, t: float) -> None:
+    db = self._db
+    if not db.zone_length[site]:
+      if self._zone is None:
+        self._open_zone = site
+      return
+    if self._zone is not None and self._zone.travelled < SAME_SITE_DISTANCE:
+      # two lists can have the same zone, with its ends at slightly different places
+      north, east = self._offsets_between(db.zone_end_latitude, db.zone_end_longitude, site, self._zone.site)
+      if math.hypot(north, east) < SAME_SITE_DISTANCE:
+        return
+    self._zone = Zone(site, t, t, float(db.zone_length[site]))
+    self._open_zone = None
 
   def _update_zone(self, t: float, latitude: float, longitude: float, heading_deg: float, v_ego: float,
-                   ahead: np.ndarray, dist: np.ndarray, right_way: np.ndarray) -> None:
+                   ahead: np.ndarray, lateral: np.ndarray, site_heading_error: np.ndarray) -> None:
     zone = self._zone
     if zone is not None:
       zone.advance(t, v_ego)
@@ -255,19 +320,31 @@ class SpeedCameraTracker:
       east = (self._db.zone_end_longitude[zone.site] - longitude) * METERS_PER_DEG * math.cos(math.radians(latitude))
       to_end = math.hypot(north, east)
       h = math.radians(heading_deg)
-      at_end = to_end < PASSED_DISTANCE and north * math.cos(h) + east * math.sin(h) <= 0.0
+      at_end = to_end < PASSED_DISTANCE + self._blind_distance and north * math.cos(h) + east * math.sin(h) <= 0.0
       # a straight line can't be longer than the road that is left, so then the car took another road
       left_road = to_end > zone.length - zone.travelled + ZONE_SLACK
       if at_end or left_road:
         self._zone = None
 
+    # traffic that crosses the road at the start, or drives next to it, doesn't enter the zone
+    right_way = ~(site_heading_error > MAX_HEADING_ERROR_ZONE_START)
     if self._prev_ahead is not None:
-      starts = np.flatnonzero((self._db.zone_length > 0) & (self._prev_ahead > 0.0) & (ahead <= 0.0) & (dist < PASSED_DISTANCE) & right_way)
+      starts = np.flatnonzero((self._db.zone_length > 0) & right_way & (self._prev_ahead > 0.0) & (ahead <= 0.0) &
+                              (ahead > -PASSED_DISTANCE - self._blind_distance) & (lateral < ZONE_WIDTH))
       if len(starts):
-        i = int(starts[np.argmin(dist[starts])])
-        self._zone = Zone(i, t, t, float(self._db.zone_length[i]))
-        self._open_zone = None
+        self._enter_zone(int(starts[np.argmin(lateral[starts])]), t)
     self._prev_ahead = ahead
+
+    upcoming = np.flatnonzero(self._db.avg_zone & right_way & (ahead > 0.0) & (ahead < MAX_BLIND_START) & (lateral < ZONE_WIDTH))
+    self._next_zone = None
+    if len(upcoming):
+      i = int(upcoming[np.argmin(ahead[upcoming])])
+      self._next_zone = (i, float(ahead[i]))
+
+  @staticmethod
+  def _offsets_between(latitude: np.ndarray, longitude: np.ndarray, a: int, b: int) -> tuple[float, float]:
+    return (float(latitude[a] - latitude[b]) * METERS_PER_DEG,
+            float(longitude[a] - longitude[b]) * METERS_PER_DEG * math.cos(math.radians(latitude[b])))
 
   @staticmethod
   def _distance_from(site: int, north: np.ndarray, east: np.ndarray) -> np.ndarray:
@@ -276,5 +353,6 @@ class SpeedCameraTracker:
   def _clear_target(self) -> None:
     self._target = None
     self._group = set()
+    self._zone_ahead = None
     self._chimed = False
     self._ahead_until = self._overspeed_until = self._overspeed_next = -math.inf

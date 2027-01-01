@@ -64,6 +64,7 @@ class SpeedCamerad:
     camera.averageSpeedZone = state.avg_zone
     camera.overspeed = state.overspeed
     camera.zoneMayContinue = state.zone_may_continue
+    camera.zoneLength = state.zone_length
     camera.zoneDistanceLeft = state.zone_distance_left
     camera.zoneAverageSpeed = state.zone_average
     camera.paused = t - self.position_ok_t > PAUSED_DELAY  # such as in a long tunnel
