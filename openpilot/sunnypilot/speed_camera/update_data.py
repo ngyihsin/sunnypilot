@@ -36,6 +36,9 @@ MIN_ROUTE_LENGTH = 5000.0  # m, shorter pieces don't tell which way the route go
 SNAP_DISTANCE = 60.0  # m
 HEADING_BASE = 50.0  # m, on both sides of the camera
 
+DUPLICATE_DISTANCE = 100.0  # m
+DUPLICATE_DISTANCE_SAME_LIMIT = 250.0  # m, also when OSM has no limit
+
 
 def to_plane(latitude, longitude) -> np.ndarray:
   """(east, north) in m. Taiwan is small enough for one plane."""
@@ -92,6 +95,22 @@ def carriageway_heading(position: np.ndarray, nominal: float, lines: list[np.nda
   return heading
 
 
+def drop_duplicates(rows: list[dict]) -> list[dict]:
+  """Drops the OSM record of a camera that the police list too. It has no direction, so it would warn the opposite traffic."""
+  police = [r for r in rows if not r["id"].startswith("osm_")]
+  if not police:
+    return rows
+  positions = to_plane([float(r["latitude"]) for r in police], [float(r["longitude"]) for r in police])
+  limits = np.array([r["limit_kph"] for r in police])
+
+  def is_duplicate(r: dict) -> bool:
+    dist = np.hypot(*(positions - to_plane(float(r["latitude"]), float(r["longitude"]))).T)
+    same_limit = (limits == r["limit_kph"]) | (limits == 0) | (r["limit_kph"] == 0)
+    return bool(np.any(dist < np.where(same_limit, DUPLICATE_DISTANCE_SAME_LIMIT, DUPLICATE_DISTANCE)))
+
+  return [r for r in rows if not (r["id"].startswith("osm_") and is_duplicate(r))]
+
+
 def convert(cameras: list[dict], carriageways: list[np.ndarray] | None = None) -> list[dict]:
   rows = []
   for c in cameras:
@@ -111,7 +130,7 @@ def convert(cameras: list[dict], carriageways: list[np.ndarray] | None = None) -
       "avg_zone": int(c["type"] == 2),
       "freeway": int(c["freeway"]),
     })
-  return sorted(rows, key=lambda r: r["id"])
+  return sorted(drop_duplicates(rows), key=lambda r: r["id"])
 
 
 def main():

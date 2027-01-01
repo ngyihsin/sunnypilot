@@ -73,6 +73,7 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleLow, .1)
 
 
+# These are LOWER, so that they never cover or silence an alert about driving, such as "Take Control"
 def speed_camera_text(sm: messaging.SubMaster, metric: bool) -> str:
   camera = sm['speedCameraSP']
   text = "Average Speed Zone" if camera.averageSpeedZone else "Speed Camera"
@@ -82,12 +83,13 @@ def speed_camera_text(sm: messaging.SubMaster, metric: bool) -> str:
 
 
 def speed_camera_ahead_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
-  distance = sm['speedCameraSP'].distance
+  camera = sm['speedCameraSP']
+  distance = f"{round(camera.distance, -1):.0f} m ahead" if metric else f"{round(camera.distance * 3.28084, -2):.0f} ft ahead"
   return Alert(
     speed_camera_text(sm, metric),
-    f"{round(distance, -1):.0f} m ahead" if metric else f"{round(distance * 3.28084, -2):.0f} ft ahead",
+    f"{distance}, may go on" if camera.averageSpeedZone else distance,
     AlertStatus.normal, AlertSize.mid,
-    Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleHigh, .5)
+    Priority.LOWER, VisualAlert.none, AudibleAlertSP.promptSingleHigh, .5)
 
 
 def speed_camera_overspeed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -95,7 +97,7 @@ def speed_camera_overspeed_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     "Slow Down",
     speed_camera_text(sm, metric),
     AlertStatus.userPrompt, AlertSize.mid,
-    Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .5)
+    Priority.LOWER, VisualAlert.none, AudibleAlert.prompt, .5)
 
 
 class EventsSP(EventsBase):
