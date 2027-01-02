@@ -40,7 +40,13 @@ sound_list_sp: dict[int, tuple[str, int | None, float]] = {
   # AudibleAlertSP, file name, play count (none for infinite)
   AudibleAlertSP.promptSingleLow: ("prompt_single_low.wav", 1, MAX_VOLUME),
   AudibleAlertSP.promptSingleHigh: ("prompt_single_high.wav", 1, MAX_VOLUME),
+  # A sound only starts again when it changes, so these have their own values: else a driving alert with the same one stays silent
+  AudibleAlertSP.speedCameraAhead: ("prompt_single_high.wav", 1, MAX_VOLUME),
+  AudibleAlertSP.speedCameraOverspeed: ("warning.wav", 1, MAX_VOLUME),
 }
+
+# these wait until any other sound is finished
+LOW_PRIORITY_SOUNDS = (AudibleAlertSP.speedCameraAhead, AudibleAlertSP.speedCameraOverspeed)
 
 sound_list: dict[int, tuple[str, int | None, float]] = {
   # AudibleAlert, file name, play count (none for infinite)
@@ -142,6 +148,8 @@ class Soundd(QuietMode):
 
   def update_alert(self, new_alert):
     current_alert_played_once = self.current_alert == AudibleAlert.none or self.current_sound_frame >= len(self.loaded_sounds[self.current_alert])
+    if new_alert in LOW_PRIORITY_SOUNDS and self.current_alert not in LOW_PRIORITY_SOUNDS and not current_alert_played_once:
+      new_alert = AudibleAlert.none
     # let looping sounds finish the current loop instead of cutting off mid tone
     if new_alert == AudibleAlert.none and self.current_alert != AudibleAlert.none and sound_list[self.current_alert][1] is None:
       if current_alert_played_once:

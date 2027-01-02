@@ -97,7 +97,7 @@ def speed_camera_ahead_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.
     speed_camera_text(sm, metric),
     distance + speed_camera_zone_text(camera, metric),
     AlertStatus.normal, AlertSize.mid,
-    Priority.LOWER, VisualAlert.none, AudibleAlertSP.promptSingleHigh, .5)
+    Priority.LOWER, VisualAlert.none, AudibleAlertSP.speedCameraAhead, .5)
 
 
 def speed_camera_overspeed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -105,7 +105,7 @@ def speed_camera_overspeed_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     "Slow Down",
     speed_camera_text(sm, metric),
     AlertStatus.userPrompt, AlertSize.mid,
-    Priority.LOWER, VisualAlert.none, AudibleAlert.prompt, .5)
+    Priority.LOWER, VisualAlert.none, AudibleAlertSP.speedCameraOverspeed, .5)
 
 
 class EventsSP(EventsBase):

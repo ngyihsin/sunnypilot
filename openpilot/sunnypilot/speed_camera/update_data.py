@@ -53,6 +53,9 @@ SAME_ADDRESS_DISTANCE = 5000.0  # m, for one address in two lists. Street names 
 SIGN_DISTANCE = 200.0  # m, from an end of a zone to the closest kilometre sign
 SIGN_SPACING = (150.0, 600.0)  # m, there is a sign every 100 m or every 500 m
 FREEWAY = re.compile(r"國道|高速公路|快速道路|快速公路")
+# a ramp, or a street next to or below the freeway, that is listed as the freeway
+NOT_MAIN_ROAD = re.compile(r"匝道|聯絡道|橋下|高架下|高架道下|平面|巷口|路口處|與.*路口")
+MIN_MAIN_ROAD_LIMIT = 60  # km/h
 
 DUPLICATE_DISTANCE = 100.0  # m
 DUPLICATE_DISTANCE_SAME_LIMIT = 250.0  # m, also when OSM has no limit
@@ -149,7 +152,7 @@ def convert(cameras: list[dict], carriageways: list[np.ndarray] | None = None) -
       "heading_deg": round(c["bearing_deg"] if exact is None else exact) % 360 if known_heading else "",
       "heading_exact": int(exact is not None),
       "avg_zone": int(c["type"] == 2),
-      "freeway": int(c["freeway"]),
+      "freeway": int(c["freeway"]), "main_road": int(c["freeway"] and NOT_MAIN_ROAD.search(c.get("road", "")) is None),
       "confidence": int(Confidence.full if c["source"] == "tw_npa" else Confidence.sign),
       "zone_end_latitude": "", "zone_end_longitude": "", "zone_length": "",
     })
@@ -175,6 +178,10 @@ def read_county_files(paths: list[str]) -> list[dict]:
       if lat is not None and lon is not None and limit:
         sites.append({"file": os.path.basename(path), "position": to_plane(lat, lon), "limit_kph": int(limit.group()), "text": " ".join(values.values())})
   return sites
+
+
+def is_main_road(address: str) -> int:
+  return int(FREEWAY.search(address) is not None and NOT_MAIN_ROAD.search(address) is None)
 
 
 def normal_address(address: str) -> str:
@@ -303,7 +310,7 @@ def add_official_list(rows: list[dict], points: list[dict], corrections: list[di
     merged.append({
       "id": p["id"], "latitude": f"{p['lat']:.6f}", "longitude": f"{p['lng']:.6f}", "limit_kph": limit,
       "heading_deg": round(heading) % 360 if heading != "" else "", "heading_exact": int(exact is not None),
-      "avg_zone": int(p["kind"] == "zone"), "freeway": int(bool(FREEWAY.search(p["address"]))),
+      "avg_zone": int(p["kind"] == "zone"), "freeway": int(bool(FREEWAY.search(p["address"]))), "main_road": is_main_road(p["address"]),
       "confidence": int(Confidence.full if confirmed and not p.get("active") else Confidence.announce),
       "zone_end_latitude": "", "zone_end_longitude": "", "zone_length": "",
     })
@@ -321,7 +328,7 @@ def add_official_list(rows: list[dict], points: list[dict], corrections: list[di
     merged.append({
       "id": z["id"], "latitude": f"{lat:.6f}", "longitude": f"{lon:.6f}", "limit_kph": min(limits, default=0),
       "heading_deg": round(bearing(across) if heading is None else heading) % 360, "heading_exact": 0,
-      "avg_zone": 1, "freeway": int(bool(FREEWAY.search(z["address"]))), "confidence": int(Confidence.full),
+      "avg_zone": 1, "freeway": int(bool(FREEWAY.search(z["address"]))), "main_road": is_main_road(z["address"]), "confidence": int(Confidence.full),
       "zone_end_latitude": f"{end_lat:.6f}", "zone_end_longitude": f"{end_lon:.6f}", "zone_length": round(length),
     })
     note(z["id"], "zone", "", f"{length:.0f} m, heading {'of the road' if heading is not None else 'from start to end'}", "official list", z["address"])
@@ -362,6 +369,9 @@ def main():
   rows, report = add_official_list(convert(export["cameras"], carriageways), points, corrections, read_county_files(args.county), carriageways,
                                    read_signs(args.signs))
   rows = sorted(drop_duplicates(rows), key=lambda r: r["id"])
+  for r in rows:
+    if r["limit_kph"] < MIN_MAIN_ROAD_LIMIT:
+      r["main_road"] = 0
   if len(rows) < MIN_SITES:
     raise SystemExit(f"only {len(rows)} sites, keeping the current data")
 
