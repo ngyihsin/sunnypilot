@@ -20,5 +20,6 @@ the file as a whole is available under ODbL 1.0.
 - `heading_deg` is the direction of travel that is enforced. It is empty for both directions, or when the source only names a place.
 - `heading_exact` is 1 when the heading was measured on the OpenStreetMap carriageway. Otherwise it is the nominal compass point.
 - `avg_zone` is 1 for 區間測速. With `zone_length` and `zone_end_*` the site is the start. Without, it is one position in the zone, and it isn't known which.
+- `main_road` is 1 for a site on a freeway itself. Some lists name the freeway for its ramps and for streets below it, those have 0.
 - `confidence` is 2 for a site on the NPA list or in an original county file, 1 for one that only the merged list has (announced, but never
   "Slow Down"), and 0 for one that only OpenStreetMap has (sign only).

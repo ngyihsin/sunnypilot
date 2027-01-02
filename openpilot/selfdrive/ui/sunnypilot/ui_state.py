@@ -66,6 +66,7 @@ class UIStateSP:
     self.rainbow_path: bool = False
     self.road_name_toggle: bool = False
     self.rocket_fuel: bool = False
+    self.speed_camera_alerts: bool = False
     self.speed_limit_mode = None
     self.standstill_timer: bool = False
     self.sunnylink_enabled: bool = False

@@ -12,7 +12,7 @@ from enum import IntEnum
 import numpy as np
 
 DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "taiwan.csv")
-FIELDS = ("id", "latitude", "longitude", "limit_kph", "heading_deg", "heading_exact", "avg_zone", "freeway",
+FIELDS = ("id", "latitude", "longitude", "limit_kph", "heading_deg", "heading_exact", "avg_zone", "freeway", "main_road",
           "confidence", "zone_end_latitude", "zone_end_longitude", "zone_length")
 
 
@@ -33,6 +33,7 @@ class CameraDatabase:
   heading_exact: np.ndarray  # measured on the road, instead of a compass point such as "southbound"
   avg_zone: np.ndarray
   freeway: np.ndarray
+  main_road: np.ndarray  # of the freeway, not one of its ramps or a street below it
   confidence: np.ndarray
   # average speed zones with both ends: the site is where it starts. NaN and 0 otherwise.
   zone_end_latitude: np.ndarray
@@ -56,6 +57,7 @@ class CameraDatabase:
       heading_exact=np.array([bool(int(r["heading_exact"])) for r in rows], dtype=bool),
       avg_zone=np.array([bool(int(r["avg_zone"])) for r in rows], dtype=bool),
       freeway=np.array([bool(int(r["freeway"])) for r in rows], dtype=bool),
+      main_road=np.array([bool(int(r["main_road"])) for r in rows], dtype=bool),
       confidence=np.array([int(r["confidence"]) for r in rows], dtype=np.int64),
       zone_end_latitude=np.array([number(r, "zone_end_latitude") for r in rows], dtype=np.float64),
       zone_end_longitude=np.array([number(r, "zone_end_longitude") for r in rows], dtype=np.float64),

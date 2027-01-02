@@ -24,10 +24,10 @@ DT = 0.2
 EventNameSP = custom.OnroadEventSP.EventName
 
 
-def site(north=0., east=0., limit=60, heading: float | str = "", avg_zone=0, freeway=0, exact=0, confidence=2, zone_end=None, zone_length=""):
+def site(north=0., east=0., limit=60, heading: float | str = "", avg_zone=0, freeway=0, exact=0, confidence=2, zone_end=None, zone_length="", main_road=None):
   return {
     "id": f"{north}_{east}_{heading}", "limit_kph": limit, "heading_deg": heading, "heading_exact": exact, "avg_zone": avg_zone, "freeway": freeway,
-    "confidence": confidence, "zone_length": zone_length,
+    "confidence": confidence, "zone_length": zone_length, "main_road": freeway if main_road is None else main_road,
     "zone_end_latitude": "" if zone_end is None else LAT + zone_end / METERS_PER_DEG, "zone_end_longitude": "" if zone_end is None else LON,
     "latitude": LAT + north / METERS_PER_DEG,
     "longitude": LON + east / (METERS_PER_DEG * math.cos(math.radians(LAT))),
@@ -218,9 +218,54 @@ class TestTracker(OpenpilotTestCase):
     assert not any(s.zone_may_continue for _, s in drive(make(zone), 60, east=60.))
     assert any(s.zone_may_continue for _, s in drive(make(zone), 60, east=20.))
 
-  def test_implausible_average(self):
-    log = drive(self.zone(), 95, start=-300., end=1500.)
-    assert any(s.zone_average for _, s in log) and not any(s.overspeed for _, s in log if s.zone_average)
+  def test_average_far_over_the_limit(self):
+    for kph in (70, 79, 82, 120):
+      inside = [s for n, s in drive(self.zone(), kph, start=-300., end=1500.) if n > 20.]
+      assert all(s.zone_average and s.overspeed for s in inside), kph
+
+  def test_open_zone_next_to_other_sites(self):
+    for north in (-35., 0., 20., 60.):
+      for confidence in (Confidence.sign, Confidence.full):
+        log = drive(make(site(limit=60), site(north=north, limit=60, confidence=confidence, avg_zone=0), site(limit=60, avg_zone=1)), 50, end=600.)
+        assert log[-1][1].zone_may_continue, (north, confidence)
+
+  def test_position_returns_facing_away_from_the_zone_end(self):
+    # a winding road, where the end is close in a straight line but still far along the road
+    tracker = make(site(limit=60, heading=0, avg_zone=1, zone_end=2000., zone_length=6000))
+    log = drive(tracker, 54, start=-300., end=150.)
+    t = len(log) * DT
+    for k in range(400):
+      tracker.update_without_position(t + k * DT, 15.)
+    for north in (900., 1900.):
+      s = tracker.update(t + 400 * DT, LAT + north / METERS_PER_DEG, LON, 180., 15.)
+      assert s.zone_average and s.zone_distance_left > 4000.
+
+  def test_zone_end_passed_without_position(self):
+    log = self.dropout(self.zone(), 60, (1900., 2150.), 2200.)
+    assert log[-1][1] == CameraState()
+
+  def test_limit_does_not_rise_with_speed(self):
+    for others in ({}, {"confidence": Confidence.announce}):
+      shown = []
+      for kph in (40, 55, 68, 75, 95, 110):
+        log = drive(make(site(limit=50), site(north=-25., limit=80, **others)), kph)
+        shown.append({s.limit_kph for n, s in log if s.camera_ahead and n > -200.})
+      assert all(s == {50} for s in shown), shown
+
+  def test_freeway_above_a_street(self):
+    for street in ({}, {"freeway": 1, "main_road": 0}):
+      # slower traffic on the freeway: it can be either road, so there is no limit and no order to slow down
+      for kph, limits, overspeed in ((45, {0}, False), (65, {0}, False), (69, {0}, False), (77, {80}, False), (95, {80}, True)):
+        log = drive(make(site(limit=80, freeway=1, heading=0), site(north=-60., limit=50, heading=0, **street)), kph, end=-70.)
+        near = [s for n, s in log if s.camera_ahead and n > -250.]
+        assert near and {s.limit_kph for s in near} == limits and all(s.overspeed == overspeed for s in near), (kph, street)
+    # the limit that is higher is exceeded on either road
+    log = drive(make(site(limit=60, freeway=1, heading=0), site(north=-60., limit=50, heading=0)), 66, end=-70.)
+    assert any(s.alert == CameraAlert.overspeed for _, s in log) and {s.limit_kph for n, s in log if s.camera_ahead and n > -250.} == {60}
+
+  def test_ramp_camera_does_not_slow_down_the_freeway(self):
+    log = drive(make(site(limit=40, freeway=1, main_road=0)), 100)
+    assert any(s.alert == CameraAlert.ahead for _, s in log) and not any(s.overspeed for _, s in log)
 
   def test_camera_in_zone(self):
     for confidence in (Confidence.sign, Confidence.full):
@@ -359,6 +404,43 @@ class TestCamerad(OpenpilotTestCase):
       am.process_alerts(1, set())
       assert am.current_alert.alert_text_1 == steer.alert_text_1
 
+  def test_never_silences_a_driving_alert(self):
+    from openpilot.cereal import log
+    from openpilot.selfdrive.selfdrived.events import EVENTS, Alert, Priority
+    from openpilot.selfdrive.ui.soundd import Soundd, sound_list
+
+    none = log.SelfdriveState.AudibleAlert.none
+    sm = {'speedCameraSP': self.camerad(limit=60).update(0., self.gps(), True).speedCameraSP}
+    names = (EventNameSP.speedCameraAhead, EventNameSP.speedCameraOverspeed)
+    cameras = [cast(Any, EVENTS_SP[n][ET.PERMANENT])(None, None, sm, True, 0, None).audible_alert for n in names]
+    assert none not in cameras and len(set(cameras)) == 2
+
+    others = [a for events in (EVENTS, {k: v for k, v in EVENTS_SP.items() if k not in names}) for e in events.values() for a in e.values()]
+    for a in others:
+      if isinstance(a, Alert) and a.audible_alert != none:
+        assert a.audible_alert not in cameras and a.priority > Priority.LOWER, a
+
+    class FakeSoundd(Soundd):
+      def load_sounds(self):
+        self.loaded_sounds = {k: np.ones(1000, dtype=np.float32) for k in sound_list}
+
+    for camera in cameras:
+      for sound in set(sound_list) - set(cameras):
+        for played in (100, 2000):  # the camera's sound goes on, or is finished while its alert is still shown
+          s = FakeSoundd()
+          s.update_alert(camera)
+          s.get_sound_data(played)
+          s.update_alert(sound)
+          assert s.current_alert == sound and s.current_sound_frame == 0
+          # the driving alert can be shorter than its sound. A looping one is stopped at the end of the alert, as usual.
+          s.get_sound_data(300)
+          s.update_alert(camera)
+          one_shot = sound_list[sound][1] is not None
+          assert (s.current_alert, s.current_sound_frame) == ((sound, 300) if one_shot else (none, 0))
+          s.get_sound_data(800)
+          s.update_alert(camera)
+          assert s.current_alert == camera
+
   def test_zone_message(self):
     zone = {"limit": 60, "heading": 0, "avg_zone": 1, "zone_end": 2000., "zone_length": 2000}
     camerad = self.camerad(**zone)
@@ -389,6 +471,25 @@ class TestCamerad(OpenpilotTestCase):
 
 
 class TestData(OpenpilotTestCase):
+  def test_freeway_traffic_within_the_limit(self):
+    # never tell a driver on the freeway to slow down when within its limit, whatever else is listed around
+    db = CameraDatabase.load()
+    sites = np.flatnonzero(db.main_road & (db.confidence > Confidence.sign))
+    assert len(sites) > 200
+    wrong = []
+    for i in sites:
+      heading = 0. if np.isnan(db.heading_deg[i]) else math.radians(db.heading_deg[i])
+      limit = int(db.limit_kph[i])
+      for kph in {limit, limit - 5, *range(55, limit, 20)}:
+        tracker = SpeedCameraTracker(db)
+        for k, d in enumerate(np.arange(-500., 0., kph / 3.6)):
+          latitude = db.latitude[i] + d * math.cos(heading) / METERS_PER_DEG
+          longitude = db.longitude[i] + d * math.sin(heading) / METERS_PER_DEG / math.cos(math.radians(latitude))
+          if tracker.update(float(k), latitude, longitude, math.degrees(heading) % 360., kph / 3.6).alert == CameraAlert.overspeed:
+            wrong.append((db.ids[i], limit, kph))
+            break
+    assert not wrong, wrong
+
   def test_every_site_makes_a_message(self):
     # past every site, below and over its limit, and into every zone
     db = CameraDatabase.load()

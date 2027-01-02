@@ -40,9 +40,11 @@ MAX_HEADING_ERROR_ZONE_START = 80.0  # deg
 
 # Much faster than the limit of a city street may mean that the car is on the freeway above or next to it. Telling the driver
 # to slow down to 50 km/h there would be dangerous, so the camera is then only shown, without calling it overspeed.
+# Without much excess it can be either road, if the freeway has a camera there too. Then the limit isn't shown.
 MAX_PLAUSIBLE_EXCESS = 20.0  # km/h
 
 SAME_SITE_DISTANCE = 250.0  # m, the sources disagree by up to this much on where a camera is
+FREEWAY_NEAR_DISTANCE = 500.0  # m, from a street camera to one of a freeway along the same way
 PASSED_DISTANCE = 80.0  # m, a site that gets behind the car from closer than this was passed
 FORGET_DISTANCE = 1000.0  # m
 FORGET_PASSED_DISTANCE = 300.0  # m
@@ -126,6 +128,7 @@ class SpeedCameraTracker:
     self._chimed = False  # for the current target
     self._zone: Zone | None = None
     self._open_zone: int | None = None  # average speed zone that the car may be in, without a known end
+    self._freeway_near: list[int] = []  # not in the group, but the car may be on that freeway
     self._zone_ahead: int | None = None  # in the group
     self._next_zone: tuple[int, float] | None = None  # the closest start ahead on this road, and how far it is
     self._prev_ahead: np.ndarray | None = None
@@ -153,18 +156,27 @@ class SpeedCameraTracker:
                heading_error(a.heading_deg, heading_deg) < 90.0 for i, a in self._announced.items())
 
   def _limit(self, v_kph: float) -> tuple[int, bool]:
-    """Limit at the target, and whether the car is over it. The records of one camera can disagree, or leave the limit out."""
+    """Limit at the target, and whether to tell the driver about being over it. The records of one camera can disagree, or leave the limit out."""
+    def lowest(sites: list[int]) -> tuple[int, int]:
+      best = max((int(self._db.confidence[i]) for i in sites), default=int(Confidence.sign))
+      return min((int(self._db.limit_kph[i]) for i in sites if self._db.confidence[i] == best), default=0), best
+
     known = [i for i in self._group if self._db.limit_kph[i] > 0]
     known = [i for i in known if self._db.confidence[i] >= Confidence.announce] or known
-    # a street camera next to the freeway must not replace the limit of the freeway
-    plausible = [i for i in known if self._is_plausible(i, v_kph)]
-    known = plausible or known
-    best = max((int(self._db.confidence[i]) for i in known), default=int(Confidence.sign))
-    limit = min((int(self._db.limit_kph[i]) for i in known if self._db.confidence[i] == best), default=0)
-    return limit, bool(plausible) and best == Confidence.full and limit < round(float(v_kph))
-
-  def _is_plausible(self, site: int, v_kph: float) -> bool:
-    return bool(self._db.freeway[site] or v_kph <= self._db.limit_kph[site] + MAX_PLAUSIBLE_EXCESS)
+    limit, confidence = main_limit, main_confidence = lowest([i for i in known if self._db.main_road[i]] or self._freeway_near)
+    street_limit, street_confidence = lowest([i for i in known if not self._db.main_road[i]])
+    if street_limit > 0:
+      on_street = v_kph <= street_limit + MAX_PLAUSIBLE_EXCESS
+      if main_limit == 0:
+        if not on_street:
+          return street_limit, False
+        limit, confidence = street_limit, street_confidence
+      elif on_street and street_limit != main_limit:
+        # the car can be on the freeway or on the street below it: only the higher limit is certainly exceeded
+        limit, confidence = max((main_limit, main_confidence), (street_limit, street_confidence))
+        if round(v_kph) <= limit:
+          return 0, False
+    return limit, confidence == Confidence.full and 0 < limit < round(v_kph)
 
   def update(self, t: float, latitude: float, longitude: float, heading_deg: float, v_ego: float) -> CameraState:
     north, east = self._offsets(latitude, longitude)
@@ -185,7 +197,6 @@ class SpeedCameraTracker:
       if passed:
         if i in self._announced:
           self._announced[i].passed = True
-        self._open_zone = i if self._db.avg_zone[i] and not self._db.zone_length[i] and lateral[i] < ZONE_WIDTH else None
       if (passed or ahead[i] <= 0.0 or lateral[i] > CONE_FOLLOWED[0] + CONE_FOLLOWED[1] * ahead[i] or
           dist[i] > FORGET_DISTANCE or site_heading_error[i] > TURNED_AWAY):
         self._clear_target()
@@ -221,6 +232,8 @@ class SpeedCameraTracker:
 
     i = self._target
     self._group |= {i, *np.flatnonzero(in_sight & (self._distance_from(i, north, east) < SAME_SITE_DISTANCE)).tolist()}
+    self._freeway_near = np.flatnonzero(in_sight & self._db.main_road & (self._db.limit_kph > 0) &
+                                        (self._distance_from(i, north, east) < FREEWAY_NEAR_DISTANCE)).tolist()
     official = [k for k in self._group if self._db.confidence[k] >= Confidence.announce]
     if official and not self._chimed:
       self._chimed = True
@@ -295,7 +308,7 @@ class SpeedCameraTracker:
   def _zone_overspeed(self) -> bool:
     assert self._zone is not None
     limit_kph, average_kph = int(self._db.limit_kph[self._zone.site]), self._zone.average * CV.MS_TO_KPH
-    return 0 < limit_kph < round(average_kph) and self._is_plausible(self._zone.site, average_kph)
+    return 0 < limit_kph < round(average_kph)
 
   def _enter_zone(self, site: int, t: float) -> None:
     db = self._db
@@ -320,19 +333,21 @@ class SpeedCameraTracker:
       east = (self._db.zone_end_longitude[zone.site] - longitude) * METERS_PER_DEG * math.cos(math.radians(latitude))
       to_end = math.hypot(north, east)
       h = math.radians(heading_deg)
-      at_end = to_end < PASSED_DISTANCE + self._blind_distance and north * math.cos(h) + east * math.sin(h) <= 0.0
+      # the end can be passed without a position, but on a winding road it can also be behind the car long before
+      blind = min(self._blind_distance, MAX_BLIND_START) if zone.travelled > zone.length / 2 else 0.0
+      at_end = to_end < PASSED_DISTANCE + blind and north * math.cos(h) + east * math.sin(h) <= 0.0
       # a straight line can't be longer than the road that is left, so then the car took another road
       left_road = to_end > zone.length - zone.travelled + ZONE_SLACK
       if at_end or left_road:
         self._zone = None
 
     # traffic that crosses the road at the start, or drives next to it, doesn't enter the zone
-    right_way = ~(site_heading_error > MAX_HEADING_ERROR_ZONE_START)
+    right_way = ~(site_heading_error > np.where(self._db.zone_length > 0, MAX_HEADING_ERROR_ZONE_START, self._max_heading_error))
     if self._prev_ahead is not None:
-      starts = np.flatnonzero((self._db.zone_length > 0) & right_way & (self._prev_ahead > 0.0) & (ahead <= 0.0) &
+      starts = np.flatnonzero(self._db.avg_zone & right_way & (self._prev_ahead > 0.0) & (ahead <= 0.0) &
                               (ahead > -PASSED_DISTANCE - self._blind_distance) & (lateral < ZONE_WIDTH))
-      if len(starts):
-        self._enter_zone(int(starts[np.argmin(lateral[starts])]), t)
+      if len(starts):  # rather one with a known end
+        self._enter_zone(min(starts.tolist(), key=lambda i: (not self._db.zone_length[i], lateral[i])), t)
     self._prev_ahead = ahead
 
     upcoming = np.flatnonzero(self._db.avg_zone & right_way & (ahead > 0.0) & (ahead < MAX_BLIND_START) & (lateral < ZONE_WIDTH))
@@ -353,6 +368,7 @@ class SpeedCameraTracker:
   def _clear_target(self) -> None:
     self._target = None
     self._group = set()
+    self._freeway_near = []
     self._zone_ahead = None
     self._chimed = False
     self._ahead_until = self._overspeed_until = self._overspeed_next = -math.inf
